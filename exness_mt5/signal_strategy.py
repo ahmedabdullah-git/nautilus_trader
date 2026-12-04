@@ -1,0 +1,361 @@
+"""Non-repainting Buy/Sell signal generator and automatic backtracker for Exness MT5."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+from exness_mt5.config import ExnessMT5Config
+
+
+MT5_TIMEFRAMES: dict[str, str] = {
+    "M1": "TIMEFRAME_M1",
+    "M5": "TIMEFRAME_M5",
+    "M15": "TIMEFRAME_M15",
+    "M30": "TIMEFRAME_M30",
+    "H1": "TIMEFRAME_H1",
+    "H4": "TIMEFRAME_H4",
+    "D1": "TIMEFRAME_D1",
+}
+
+
+@dataclass(frozen=True)
+class SignalParams:
+    """Parameters for the EMA + Supertrend (ATR) + RSI signal engine."""
+
+    fast_ema: int = 9
+    slow_ema: int = 21
+    atr_period: int = 14
+    supertrend_mult: float = 2.0
+    rsi_period: int = 14
+    rsi_buy_max: float = 70.0
+    rsi_sell_min: float = 30.0
+    sl_atr_mult: float = 1.5
+    tp_atr_mult: float = 3.0
+
+
+@dataclass(frozen=True)
+class TradeSignal:
+    """A single closed-bar Buy or Sell signal with ATR-based SL/TP."""
+
+    timestamp: str
+    side: str  # "BUY" or "SELL"
+    entry: float
+    sl: float
+    tp: float
+    rsi: float
+    atr: float
+
+
+@dataclass(frozen=True)
+class BacktestTrade:
+    """Simulated trade outcome from backtracking a signal through subsequent bars."""
+
+    signal: TradeSignal
+    exit_time: str
+    exit_price: float
+    outcome: str  # "TP", "SL", "REVERSE", or "OPEN"
+    pnl_price: float
+
+
+@dataclass(frozen=True)
+class BacktestSummary:
+    """Aggregate backtrack performance metrics and latest live signal."""
+
+    symbol: str
+    timeframe: str
+    bars_analyzed: int
+    total_signals: int
+    closed_trades: int
+    wins: int
+    losses: int
+    win_rate_pct: float
+    net_pnl_price: float
+    profit_factor: float
+    latest_bar_time: str
+    latest_close: float
+    latest_signal: str  # "BUY", "SELL", or "HOLD"
+    latest_sl: float | None
+    latest_tp: float | None
+    trades: list[BacktestTrade]
+
+
+def compute_indicators(df: pd.DataFrame, params: SignalParams) -> pd.DataFrame:
+    """Compute EMA, ATR, Supertrend, RSI, and non-repainting BUY/SELL signals."""
+    out = df.copy()
+    close = out["close"].astype(float)
+    high = out["high"].astype(float)
+    low = out["low"].astype(float)
+
+    out["ema_fast"] = close.ewm(span=params.fast_ema, adjust=False).mean()
+    out["ema_slow"] = close.ewm(span=params.slow_ema, adjust=False).mean()
+
+    prev_close = close.shift(1)
+    tr = pd.concat(
+        [
+            high - low,
+            (high - prev_close).abs(),
+            (low - prev_close).abs(),
+        ],
+        axis=1,
+    ).max(axis=1)
+    out["atr"] = tr.ewm(alpha=1.0 / params.atr_period, adjust=False).mean()
+
+    delta = close.diff()
+    gain = delta.clip(lower=0.0)
+    loss = (-delta).clip(lower=0.0)
+    avg_gain = gain.ewm(alpha=1.0 / params.rsi_period, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1.0 / params.rsi_period, adjust=False).mean()
+    rs = avg_gain / avg_loss.replace(0.0, np.nan)
+    out["rsi"] = (100.0 - (100.0 / (1.0 + rs))).fillna(50.0)
+
+    # Supertrend calculation (classic non-repainting closed-bar bands)
+    hl2 = (high + low) / 2.0
+    upper_basic = (hl2 + params.supertrend_mult * out["atr"]).to_numpy()
+    lower_basic = (hl2 - params.supertrend_mult * out["atr"]).to_numpy()
+    close_arr = close.to_numpy()
+    n = len(out)
+
+    final_upper = upper_basic.copy()
+    final_lower = lower_basic.copy()
+    trend = np.ones(n, dtype=np.int8)  # 1 = bullish, -1 = bearish
+
+    for i in range(1, n):
+        if upper_basic[i] < final_upper[i - 1] or close_arr[i - 1] > final_upper[i - 1]:
+            final_upper[i] = upper_basic[i]
+        else:
+            final_upper[i] = final_upper[i - 1]
+
+        if lower_basic[i] > final_lower[i - 1] or close_arr[i - 1] < final_lower[i - 1]:
+            final_lower[i] = lower_basic[i]
+        else:
+            final_lower[i] = final_lower[i - 1]
+
+        if trend[i - 1] == -1 and close_arr[i] > final_upper[i - 1]:
+            trend[i] = 1
+        elif trend[i - 1] == 1 and close_arr[i] < final_lower[i - 1]:
+            trend[i] = -1
+        else:
+            trend[i] = trend[i - 1]
+
+    out["st_trend"] = trend
+
+    # Signal triggers on closed-bar confluence:
+    # BUY: Supertrend bullish + fast EMA > slow EMA + RSI < buy_max (on flip or EMA cross)
+    # SELL: Supertrend bearish + fast EMA < slow EMA + RSI > sell_min (on flip or EMA cross)
+    bull_cond = (out["st_trend"] == 1) & (out["ema_fast"] > out["ema_slow"])
+    bear_cond = (out["st_trend"] == -1) & (out["ema_fast"] < out["ema_slow"])
+
+    bull_trigger = bull_cond & (~bull_cond.shift(1, fill_value=False)) & (out["rsi"] <= params.rsi_buy_max)
+    bear_trigger = bear_cond & (~bear_cond.shift(1, fill_value=False)) & (out["rsi"] >= params.rsi_sell_min)
+
+    warmup = max(params.slow_ema, params.atr_period, params.rsi_period)
+    signal = np.full(n, "HOLD", dtype=object)
+    for i in range(warmup, n):
+        if bool(bull_trigger.iloc[i]):
+            signal[i] = "BUY"
+        elif bool(bear_trigger.iloc[i]):
+            signal[i] = "SELL"
+
+    out["signal"] = signal
+    return out
+
+
+def backtrack_signals(
+    df: pd.DataFrame,
+    symbol: str,
+    timeframe: str,
+    params: SignalParams | None = None,
+) -> BacktestSummary:
+    """Run indicators and backtrack every Buy/Sell signal through subsequent bars."""
+    cfg = params if params is not None else SignalParams()
+    enriched = compute_indicators(df, cfg)
+
+    trades: list[BacktestTrade] = []
+    open_sig: TradeSignal | None = None
+
+    for i in range(len(enriched)):
+        row = enriched.iloc[i]
+        ts = str(row["time_str"])
+        hi = float(row["high"])
+        lo = float(row["low"])
+        cl = float(row["close"])
+        sig_str = str(row["signal"])
+        atr = float(row["atr"])
+        rsi = float(row["rsi"])
+
+        # Check exit on currently open trade first
+        if open_sig is not None:
+            if open_sig.side == "BUY":
+                if lo <= open_sig.sl:
+                    trades.append(BacktestTrade(open_sig, ts, open_sig.sl, "SL", open_sig.sl - open_sig.entry))
+                    open_sig = None
+                elif hi >= open_sig.tp:
+                    trades.append(BacktestTrade(open_sig, ts, open_sig.tp, "TP", open_sig.tp - open_sig.entry))
+                    open_sig = None
+                elif sig_str == "SELL":
+                    trades.append(BacktestTrade(open_sig, ts, cl, "REVERSE", cl - open_sig.entry))
+                    open_sig = None
+            else:
+                if hi >= open_sig.sl:
+                    trades.append(BacktestTrade(open_sig, ts, open_sig.sl, "SL", open_sig.entry - open_sig.sl))
+                    open_sig = None
+                elif lo <= open_sig.tp:
+                    trades.append(BacktestTrade(open_sig, ts, open_sig.tp, "TP", open_sig.entry - open_sig.tp))
+                    open_sig = None
+                elif sig_str == "BUY":
+                    trades.append(BacktestTrade(open_sig, ts, cl, "REVERSE", open_sig.entry - cl))
+                    open_sig = None
+
+        # Open a new trade if flat and signal triggered
+        if open_sig is None and sig_str in ("BUY", "SELL") and atr > 0:
+            if sig_str == "BUY":
+                sl = cl - cfg.sl_atr_mult * atr
+                tp = cl + cfg.tp_atr_mult * atr
+            else:
+                sl = cl + cfg.sl_atr_mult * atr
+                tp = cl - cfg.tp_atr_mult * atr
+            open_sig = TradeSignal(ts, sig_str, cl, sl, tp, rsi, atr)
+
+    # Mark any still-open trade at the final bar
+    last = enriched.iloc[-1]
+    if open_sig is not None:
+        cl = float(last["close"])
+        pnl = (cl - open_sig.entry) if open_sig.side == "BUY" else (open_sig.entry - cl)
+        trades.append(BacktestTrade(open_sig, str(last["time_str"]), cl, "OPEN", pnl))
+
+    closed = [t for t in trades if t.outcome != "OPEN"]
+    wins = sum(1 for t in closed if t.pnl_price > 0)
+    losses = sum(1 for t in closed if t.pnl_price <= 0)
+    win_rate = (wins / len(closed) * 100.0) if closed else 0.0
+    gross_profit = sum(t.pnl_price for t in closed if t.pnl_price > 0)
+    gross_loss = abs(sum(t.pnl_price for t in closed if t.pnl_price < 0))
+    profit_factor = (gross_profit / gross_loss) if gross_loss > 0 else (float("inf") if gross_profit > 0 else 0.0)
+    net_pnl = sum(t.pnl_price for t in closed)
+
+    latest_sig = str(last["signal"])
+    latest_close = float(last["close"])
+    latest_atr = float(last["atr"])
+    latest_sl: float | None = None
+    latest_tp: float | None = None
+    if latest_sig == "BUY":
+        latest_sl = latest_close - cfg.sl_atr_mult * latest_atr
+        latest_tp = latest_close + cfg.tp_atr_mult * latest_atr
+    elif latest_sig == "SELL":
+        latest_sl = latest_close + cfg.sl_atr_mult * latest_atr
+        latest_tp = latest_close - cfg.tp_atr_mult * latest_atr
+
+    return BacktestSummary(
+        symbol=symbol,
+        timeframe=timeframe,
+        bars_analyzed=len(enriched),
+        total_signals=len(trades),
+        closed_trades=len(closed),
+        wins=wins,
+        losses=losses,
+        win_rate_pct=win_rate,
+        net_pnl_price=net_pnl,
+        profit_factor=profit_factor,
+        latest_bar_time=str(last["time_str"]),
+        latest_close=latest_close,
+        latest_signal=latest_sig,
+        latest_sl=latest_sl,
+        latest_tp=latest_tp,
+        trades=trades,
+    )
+
+
+def fetch_exness_bars_df(
+    config: ExnessMT5Config,
+    symbol: str,
+    timeframe: str = "M5",
+    bars: int = 500,
+    mt5_module: Any | None = None,
+) -> pd.DataFrame:
+    """Connect to Exness MT5 and fetch historical closed OHLCV bars as a DataFrame."""
+    if mt5_module is None:
+        import MetaTrader5 as mt5  # type: ignore[import-not-found]
+    else:
+        mt5 = mt5_module
+
+    tf_key = timeframe.upper()
+    if tf_key not in MT5_TIMEFRAMES:
+        raise ValueError(f"Unsupported timeframe '{timeframe}'. Supported: {sorted(MT5_TIMEFRAMES)}")
+
+    kwargs: dict[str, Any] = {}
+    if config.mt5_path:
+        kwargs["path"] = config.mt5_path
+    if config.login is not None and config.password is not None and config.server is not None:
+        kwargs["login"] = config.login
+        kwargs["password"] = config.password
+        kwargs["server"] = config.server
+
+    if not mt5.initialize(**kwargs):
+        raise RuntimeError(f"MT5 initialize failed: {mt5.last_error()}")
+
+    try:
+        mt5.symbol_select(symbol, True)
+        mt5_tf = getattr(mt5, MT5_TIMEFRAMES[tf_key])
+        # Start from pos=1 to use only closed bars (prevents repainting on live forming candle)
+        rates = mt5.copy_rates_from_pos(symbol, mt5_tf, 1, bars)
+        if rates is None or len(rates) == 0:
+            raise RuntimeError(f"No bars returned for {symbol} {tf_key}: {mt5.last_error()}")
+    finally:
+        mt5.shutdown()
+
+    df = pd.DataFrame(rates)
+    df["time_str"] = [
+        datetime.fromtimestamp(int(t), tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
+        for t in df["time"]
+    ]
+    return df
+
+
+def format_report(summary: BacktestSummary, recent_count: int = 10) -> str:
+    """Format a concise terminal summary of signals and backtrack results."""
+    pf_str = f"{summary.profit_factor:.2f}" if np.isfinite(summary.profit_factor) else "INF"
+    lines = [
+        f"=== Exness Signal Backtrack: {summary.symbol} ({summary.timeframe}) ===",
+        f"Bars analyzed : {summary.bars_analyzed} (closed bars, non-repainting)",
+        f"Total signals : {summary.total_signals} | Closed: {summary.closed_trades} "
+        f"(W:{summary.wins} / L:{summary.losses} | WinRate: {summary.win_rate_pct:.1f}%)",
+        f"Net PnL (px)  : {summary.net_pnl_price:+.5f} | Profit Factor: {pf_str}",
+        f"Latest bar    : {summary.latest_bar_time} UTC | Close: {summary.latest_close:.5f} | "
+        f"Signal: {summary.latest_signal}",
+    ]
+    if summary.latest_sl is not None and summary.latest_tp is not None:
+        lines.append(f"Suggested SL/TP: SL={summary.latest_sl:.5f} | TP={summary.latest_tp:.5f}")
+
+    lines.append(f"\nRecent signals (last {min(recent_count, len(summary.trades))}):")
+    lines.append(f"{'Time (UTC)':<17} {'Side':<5} {'Entry':>10} {'SL':>10} {'TP':>10} {'Exit':>10} {'Result':<8} {'PnL':>10}")
+    for tr in summary.trades[-recent_count:]:
+        s = tr.signal
+        lines.append(
+            f"{s.timestamp:<17} {s.side:<5} {s.entry:>10.5f} {s.sl:>10.5f} "
+            f"{s.tp:>10.5f} {tr.exit_price:>10.5f} {tr.outcome:<8} {tr.pnl_price:>+10.5f}"
+        )
+    return "\n".join(lines)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Exness MT5 Buy/Sell signal generator & backtracker")
+    parser.add_argument("--symbol", default="EURUSDm", help="Exness MT5 symbol (e.g. EURUSDm, XAUUSDm)")
+    parser.add_argument("--timeframe", default="M5", help="Timeframe (M1, M5, M15, M30, H1, H4, D1)")
+    parser.add_argument("--bars", type=int, default=500, help="Number of historical closed bars")
+    parser.add_argument("--recent", type=int, default=10, help="Number of recent signals to print")
+    parser.add_argument("--env", default=None, help="Path to .env file")
+    args = parser.parse_args()
+
+    cfg = ExnessMT5Config.from_env(args.env)
+    df = fetch_exness_bars_df(cfg, symbol=args.symbol, timeframe=args.timeframe, bars=args.bars)
+    summary = backtrack_signals(df, symbol=args.symbol, timeframe=args.timeframe)
+    print(format_report(summary, recent_count=args.recent))
+
+
+if __name__ == "__main__":
+    main()
