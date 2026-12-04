@@ -15,9 +15,9 @@ body {
 }
 
 .app-shell {
-  max-width: 1440px;
+  max-width: 1600px;
   margin: 0 auto;
-  padding: 16px 20px 28px;
+  padding: 14px 18px 28px;
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -70,7 +70,7 @@ body {
 .controls {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   flex-wrap: wrap;
 }
 
@@ -94,7 +94,8 @@ button {
   gap: 4px;
 }
 
-.tf-group button.active {
+.tf-group button.active,
+.active-toggle {
   background: #2563eb;
   border-color: #3b82f6;
 }
@@ -104,6 +105,174 @@ button {
   border-color: #00e676;
   color: #00e676;
   font-weight: 600;
+}
+
+.workspace-grid {
+  display: grid;
+  grid-template-columns: 270px minmax(0, 1fr);
+  gap: 12px;
+  align-items: start;
+}
+
+@media (max-width: 1024px) {
+  .workspace-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.scanner-sidebar {
+  background: #0f1522;
+  border: 1px solid #1f2a3d;
+  border-radius: 10px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.scanner-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.scanner-header h2 {
+  margin: 0;
+  font-size: 14px;
+  color: #cdd8eb;
+}
+
+.scanner-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.scanner-empty {
+  color: #7c8da8;
+  font-size: 12px;
+  padding: 10px 4px;
+}
+
+.scanner-card {
+  width: 100%;
+  text-align: left;
+  background: #0b101b;
+  border: 1px solid #1d283b;
+  border-radius: 8px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  transition: border-color 0.15s ease;
+}
+
+.scanner-card:hover {
+  border-color: #3b82f6;
+}
+
+.scanner-card.selected {
+  border-color: #3b82f6;
+  background: #121c30;
+}
+
+.scanner-row-top,
+.scanner-row-mid,
+.scanner-row-bot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.scanner-sym {
+  font-weight: 600;
+  font-size: 13px;
+}
+
+.scanner-price {
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: #cbd5e1;
+}
+
+.strength-badge {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 4px;
+}
+
+.badge-buy {
+  background: #0d3b26;
+  color: #00e676;
+}
+
+.badge-sell {
+  background: #3d151c;
+  color: #ff5252;
+}
+
+.badge-hold {
+  background: #1e293b;
+  color: #94a3b8;
+}
+
+.conf-bar-wrap {
+  height: 4px;
+  width: 100%;
+  background: #1b2436;
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.conf-bar-fill {
+  height: 100%;
+}
+
+.conf-bar-fill.bull {
+  background: #00e676;
+}
+
+.conf-bar-fill.bear {
+  background: #ff5252;
+}
+
+.mtf-pills,
+.mtf-inline {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.mtf-dot {
+  font-size: 10px;
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: #1c2536;
+  color: #94a3b8;
+}
+
+.mtf-dot.bull {
+  background: #0d3b26;
+  color: #00e676;
+}
+
+.mtf-dot.bear {
+  background: #3d151c;
+  color: #ff5252;
+}
+
+.scanner-meta {
+  font-size: 11px;
+  color: #8b9bb8;
+}
+
+.main-column {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
 }
 
 .params-bar {
@@ -152,7 +321,7 @@ button {
 
 .stats-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
   gap: 10px;
 }
 
@@ -160,7 +329,7 @@ button {
   background: #0f1522;
   border: 1px solid #1f2a3d;
   border-radius: 10px;
-  padding: 12px 14px;
+  padding: 10px 12px;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -174,7 +343,7 @@ button {
 }
 
 .stat-card .value {
-  font-size: 18px;
+  font-size: 15px;
   font-weight: 600;
 }
 
@@ -198,11 +367,12 @@ button {
   border: 1px solid #1f2a3d;
   border-radius: 10px;
   padding: 12px;
+  overflow-x: auto;
 }
 
 .chart-container {
   width: 100%;
-  min-height: 540px;
+  min-height: 520px;
 }
 
 .table-card h2 {
@@ -214,14 +384,15 @@ button {
 table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 13px;
+  font-size: 12px;
 }
 
 th,
 td {
   text-align: left;
-  padding: 8px 10px;
+  padding: 7px 9px;
   border-bottom: 1px solid #182234;
+  white-space: nowrap;
 }
 
 th {
