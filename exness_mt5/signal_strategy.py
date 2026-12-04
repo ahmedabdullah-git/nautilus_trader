@@ -37,11 +37,15 @@ class SignalParams:
     rsi_sell_min: float = 30.0
     sl_atr_mult: float = 1.5
     tp_atr_mult: float = 3.0
+    tp1_atr_mult: float = 1.5
+    tp2_atr_mult: float = 2.5
+    tp3_atr_mult: float = 4.0
+    swing_lookback: int = 5
 
 
 @dataclass(frozen=True)
 class TradeSignal:
-    """A single closed-bar Buy or Sell signal with ATR-based SL/TP."""
+    """A single closed-bar Buy or Sell signal with ATR-based SL and TP1/TP2/TP3."""
 
     timestamp: str
     side: str  # "BUY" or "SELL"
@@ -50,6 +54,11 @@ class TradeSignal:
     tp: float
     rsi: float
     atr: float
+    tp1: float = 0.0
+    tp2: float = 0.0
+    tp3: float = 0.0
+    confidence: int = 50
+    strength: str = "BUY"
 
 
 @dataclass(frozen=True)
@@ -144,10 +153,72 @@ def compute_indicators(df: pd.DataFrame, params: SignalParams) -> pd.DataFrame:
             trend[i] = trend[i - 1]
 
     out["st_trend"] = trend
+    out["supertrend"] = np.where(trend == 1, final_lower, final_upper)
+
+    # Volatility regime (ATR relative to its 20-bar mean)
+    atr_sma = out["atr"].rolling(20, min_periods=1).mean().replace(0.0, np.nan)
+    atr_ratio = (out["atr"] / atr_sma).fillna(1.0)
+    out["atr_ratio"] = atr_ratio
+
+    # Non-repainting swing-based Market Structure (BOS / CHoCH)
+    lb = max(2, params.swing_lookback)
+    high_arr = high.to_numpy()
+    low_arr = low.to_numpy()
+    structure = np.full(n, "", dtype=object)
+    last_swing_high = np.nan
+    last_swing_low = np.nan
+    market_bias = 0  # 1 bullish, -1 bearish
+
+    for i in range(lb, n):
+        # Confirmed pivot from lb bars ago (strictly causal — no lookahead)
+        pivot_idx = i - lb
+        if pivot_idx >= lb:
+            window_hi = high_arr[pivot_idx - lb : i + 1]
+            window_lo = low_arr[pivot_idx - lb : i + 1]
+            if high_arr[pivot_idx] >= np.max(window_hi):
+                last_swing_high = high_arr[pivot_idx]
+            if low_arr[pivot_idx] <= np.min(window_lo):
+                last_swing_low = low_arr[pivot_idx]
+
+        if not np.isnan(last_swing_high) and close_arr[i] > last_swing_high:
+            structure[i] = "BULL_CHOCH" if market_bias == -1 else "BULL_BOS"
+            market_bias = 1
+            last_swing_high = np.nan
+        elif not np.isnan(last_swing_low) and close_arr[i] < last_swing_low:
+            structure[i] = "BEAR_CHOCH" if market_bias == 1 else "BEAR_BOS"
+            market_bias = -1
+            last_swing_low = np.nan
+
+    out["structure"] = structure
+
+    # Confluence confidence score (0-100) per bar
+    ema_bull = (out["ema_fast"] > out["ema_slow"]).to_numpy()
+    rsi_arr = out["rsi"].to_numpy()
+    atr_ratio_arr = atr_ratio.to_numpy()
+    confidence = np.zeros(n, dtype=np.int32)
+    for i in range(n):
+        bull = trend[i] == 1
+        score = 35  # Supertrend base alignment
+        if (bull and ema_bull[i]) or ((not bull) and (not ema_bull[i])):
+            score += 25
+        if bull and 45.0 <= rsi_arr[i] <= params.rsi_buy_max:
+            score += 20
+        elif (not bull) and params.rsi_sell_min <= rsi_arr[i] <= 55.0:
+            score += 20
+        elif (bull and rsi_arr[i] < 45.0) or ((not bull) and rsi_arr[i] > 55.0):
+            score += 10
+        if atr_ratio_arr[i] >= 0.95:
+            score += 10
+        if (bull and structure[i] in ("BULL_BOS", "BULL_CHOCH")) or (
+            (not bull) and structure[i] in ("BEAR_BOS", "BEAR_CHOCH")
+        ):
+            score += 10
+        confidence[i] = min(score, 100)
+    out["confidence"] = confidence
 
     # Signal triggers on closed-bar confluence:
-    # BUY: Supertrend bullish + fast EMA > slow EMA + RSI < buy_max (on flip or EMA cross)
-    # SELL: Supertrend bearish + fast EMA < slow EMA + RSI > sell_min (on flip or EMA cross)
+    # BUY: Supertrend bullish + fast EMA > slow EMA + RSI <= buy_max (on flip or EMA cross)
+    # SELL: Supertrend bearish + fast EMA < slow EMA + RSI >= sell_min (on flip or EMA cross)
     bull_cond = (out["st_trend"] == 1) & (out["ema_fast"] > out["ema_slow"])
     bear_cond = (out["st_trend"] == -1) & (out["ema_fast"] < out["ema_slow"])
 
@@ -214,13 +285,35 @@ def backtrack_signals(
 
         # Open a new trade if flat and signal triggered
         if open_sig is None and sig_str in ("BUY", "SELL") and atr > 0:
+            conf = int(row["confidence"])
             if sig_str == "BUY":
                 sl = cl - cfg.sl_atr_mult * atr
                 tp = cl + cfg.tp_atr_mult * atr
+                tp1 = cl + cfg.tp1_atr_mult * atr
+                tp2 = cl + cfg.tp2_atr_mult * atr
+                tp3 = cl + cfg.tp3_atr_mult * atr
+                strength = "STRONG BUY" if conf >= 80 else "BUY"
             else:
                 sl = cl + cfg.sl_atr_mult * atr
                 tp = cl - cfg.tp_atr_mult * atr
-            open_sig = TradeSignal(ts, sig_str, cl, sl, tp, rsi, atr)
+                tp1 = cl - cfg.tp1_atr_mult * atr
+                tp2 = cl - cfg.tp2_atr_mult * atr
+                tp3 = cl - cfg.tp3_atr_mult * atr
+                strength = "STRONG SELL" if conf >= 80 else "SELL"
+            open_sig = TradeSignal(
+                timestamp=ts,
+                side=sig_str,
+                entry=cl,
+                sl=sl,
+                tp=tp,
+                rsi=rsi,
+                atr=atr,
+                tp1=tp1,
+                tp2=tp2,
+                tp3=tp3,
+                confidence=conf,
+                strength=strength,
+            )
 
     # Mark any still-open trade at the final bar
     last = enriched.iloc[-1]

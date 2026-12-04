@@ -12,18 +12,47 @@ export interface LinePoint {
   value: number;
 }
 
+export interface SupertrendPoint {
+  time: number;
+  value: number;
+  color: string;
+}
+
+export interface StructureMarker {
+  time: number;
+  label: string;
+  side: "BULL" | "BEAR";
+}
+
+export type SignalStrength = "STRONG BUY" | "BUY" | "HOLD" | "SELL" | "STRONG SELL";
+
 export interface SignalRecord {
   time: number;
   timestamp: string;
   side: "BUY" | "SELL";
+  strength: SignalStrength;
+  confidence: number;
   entry: number;
   sl: number;
   tp: number;
+  tp1: number;
+  tp2: number;
+  tp3: number;
   rsi: number;
   outcome: "TP" | "SL" | "REVERSE" | "OPEN";
   exitTime: string;
   exitPrice: number;
   pnl: number;
+}
+
+export interface RegimeInfo {
+  trend: "BULL" | "BEAR";
+  volatility: "HIGH" | "NORMAL" | "LOW";
+  atrRatio: number;
+  rsi: number;
+  confidence: number;
+  signalStrength: SignalStrength;
+  mtf: Record<string, "BULL" | "BEAR" | "FLAT">;
 }
 
 export interface AccountSummary {
@@ -67,6 +96,34 @@ export interface ChartPayload {
   candles: CandlePoint[];
   emaFast: LinePoint[];
   emaSlow: LinePoint[];
+  supertrend: SupertrendPoint[];
+  structure: StructureMarker[];
   signals: SignalRecord[];
+  regime: RegimeInfo;
   summary: BacktestSummaryPayload;
+}
+
+export interface ScannerItem {
+  symbol: string;
+  timeframe: string;
+  bid: number;
+  ask: number;
+  trend: "BULL" | "BEAR";
+  signalStrength: SignalStrength;
+  confidence: number;
+  rsi: number;
+  mtf: Record<string, "BULL" | "BEAR" | "FLAT">;
+  winRatePct: number;
+  profitFactor: number | null;
+  lastSide: "BUY" | "SELL" | "HOLD";
+  lastEntry: number | null;
+  lastSl: number | null;
+  lastTp1: number | null;
+  lastTp2: number | null;
+  lastTp3: number | null;
+}
+
+export interface ScannerPayload {
+  timeframe: string;
+  items: ScannerItem[];
 }

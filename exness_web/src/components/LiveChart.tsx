@@ -17,14 +17,16 @@ import type { ChartPayload } from "../types";
 
 interface LiveChartProps {
   data: ChartPayload | null;
+  showStructure: boolean;
 }
 
-export function LiveChart({ data }: LiveChartProps) {
+export function LiveChart({ data, showStructure }: LiveChartProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const candleSeriesRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
   const emaFastSeriesRef = useRef<ISeriesApi<"Line"> | null>(null);
   const emaSlowSeriesRef = useRef<ISeriesApi<"Line"> | null>(null);
+  const supertrendSeriesRef = useRef<ISeriesApi<"Line"> | null>(null);
   const markersRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
   const priceLinesRef = useRef<IPriceLine[]>([]);
   const lastViewKeyRef = useRef<string>("");
@@ -55,7 +57,7 @@ export function LiveChart({ data }: LiveChartProps) {
         secondsVisible: false,
       },
       width: container.clientWidth,
-      height: 540,
+      height: 520,
     });
 
     const candleSeries = chart.addSeries(CandlestickSeries, {
@@ -66,22 +68,31 @@ export function LiveChart({ data }: LiveChartProps) {
       wickDownColor: "#ef5350",
     });
 
-    const emaFastSeries = chart.addSeries(LineSeries, {
-      color: "#29b6f6",
+    const supertrendSeries = chart.addSeries(LineSeries, {
       lineWidth: 2,
       priceLineVisible: false,
+      lastValueVisible: false,
+    });
+
+    const emaFastSeries = chart.addSeries(LineSeries, {
+      color: "#29b6f6",
+      lineWidth: 1,
+      priceLineVisible: false,
+      lastValueVisible: false,
     });
 
     const emaSlowSeries = chart.addSeries(LineSeries, {
       color: "#ffa726",
-      lineWidth: 2,
+      lineWidth: 1,
       priceLineVisible: false,
+      lastValueVisible: false,
     });
 
     const markersPlugin = createSeriesMarkers(candleSeries, []);
 
     chartRef.current = chart;
     candleSeriesRef.current = candleSeries;
+    supertrendSeriesRef.current = supertrendSeries;
     emaFastSeriesRef.current = emaFastSeries;
     emaSlowSeriesRef.current = emaSlowSeries;
     markersRef.current = markersPlugin;
@@ -99,6 +110,7 @@ export function LiveChart({ data }: LiveChartProps) {
       chart.remove();
       chartRef.current = null;
       candleSeriesRef.current = null;
+      supertrendSeriesRef.current = null;
       emaFastSeriesRef.current = null;
       emaSlowSeriesRef.current = null;
       markersRef.current = null;
@@ -108,45 +120,78 @@ export function LiveChart({ data }: LiveChartProps) {
 
   useEffect(() => {
     const candleSeries = candleSeriesRef.current;
+    const supertrendSeries = supertrendSeriesRef.current;
     const emaFastSeries = emaFastSeriesRef.current;
     const emaSlowSeries = emaSlowSeriesRef.current;
     const markersPlugin = markersRef.current;
     const chart = chartRef.current;
 
-    if (!data || !candleSeries || !emaFastSeries || !emaSlowSeries || !markersPlugin || !chart) {
+    if (
+      !data ||
+      !candleSeries ||
+      !supertrendSeries ||
+      !emaFastSeries ||
+      !emaSlowSeries ||
+      !markersPlugin ||
+      !chart
+    ) {
       return;
     }
 
-    const candles = data.candles.map((c) => ({
-      time: c.time as UTCTimestamp,
-      open: c.open,
-      high: c.high,
-      low: c.low,
-      close: c.close,
-    }));
+    candleSeries.setData(
+      data.candles.map((c) => ({
+        time: c.time as UTCTimestamp,
+        open: c.open,
+        high: c.high,
+        low: c.low,
+        close: c.close,
+      })),
+    );
 
-    const emaFast = data.emaFast.map((p) => ({
-      time: p.time as UTCTimestamp,
-      value: p.value,
-    }));
+    supertrendSeries.setData(
+      data.supertrend.map((p) => ({
+        time: p.time as UTCTimestamp,
+        value: p.value,
+        color: p.color,
+      })),
+    );
 
-    const emaSlow = data.emaSlow.map((p) => ({
-      time: p.time as UTCTimestamp,
-      value: p.value,
-    }));
+    emaFastSeries.setData(
+      data.emaFast.map((p) => ({
+        time: p.time as UTCTimestamp,
+        value: p.value,
+      })),
+    );
 
-    candleSeries.setData(candles);
-    emaFastSeries.setData(emaFast);
-    emaSlowSeries.setData(emaSlow);
+    emaSlowSeries.setData(
+      data.emaSlow.map((p) => ({
+        time: p.time as UTCTimestamp,
+        value: p.value,
+      })),
+    );
 
-    const markers: SeriesMarker<Time>[] = data.signals.map((s) => ({
+    const signalMarkers: SeriesMarker<Time>[] = data.signals.map((s) => ({
       time: s.time as UTCTimestamp,
       position: s.side === "BUY" ? "belowBar" : "aboveBar",
       color: s.side === "BUY" ? "#00e676" : "#ff5252",
       shape: s.side === "BUY" ? "arrowUp" : "arrowDown",
-      text: `${s.side} (${s.outcome})`,
+      text: `${s.strength} (${s.outcome})`,
     }));
-    markersPlugin.setMarkers(markers);
+
+    const structureMarkers: SeriesMarker<Time>[] = showStructure
+      ? data.structure.map((m) => ({
+          time: m.time as UTCTimestamp,
+          position: m.side === "BULL" ? "aboveBar" : "belowBar",
+          color: m.side === "BULL" ? "#38bdf8" : "#f472b6",
+          shape: "circle",
+          text: m.label,
+        }))
+      : [];
+
+    const combined = [...signalMarkers, ...structureMarkers].sort(
+      (a, b) => Number(a.time) - Number(b.time),
+    );
+    markersPlugin.setMarkers(combined);
 
     for (const line of priceLinesRef.current) {
       candleSeries.removePriceLine(line);
@@ -157,20 +202,36 @@ export function LiveChart({ data }: LiveChartProps) {
     if (latestTrade) {
       priceLinesRef.current.push(
         candleSeries.createPriceLine({
-          price: latestTrade.tp,
-          color: "#00e676",
-          lineWidth: 1,
-          lineStyle: 2,
-          axisLabelVisible: true,
-          title: `TP (${latestTrade.side})`,
-        }),
-        candleSeries.createPriceLine({
           price: latestTrade.sl,
           color: "#ff5252",
           lineWidth: 1,
           lineStyle: 2,
           axisLabelVisible: true,
           title: `SL (${latestTrade.side})`,
+        }),
+        candleSeries.createPriceLine({
+          price: latestTrade.tp1,
+          color: "#4ade80",
+          lineWidth: 1,
+          lineStyle: 2,
+          axisLabelVisible: true,
+          title: "TP1 (1.5R)",
+        }),
+        candleSeries.createPriceLine({
+          price: latestTrade.tp2,
+          color: "#22c55e",
+          lineWidth: 1,
+          lineStyle: 2,
+          axisLabelVisible: true,
+          title: "TP2 (2.5R)",
+        }),
+        candleSeries.createPriceLine({
+          price: latestTrade.tp3,
+          color: "#00e676",
+          lineWidth: 1,
+          lineStyle: 2,
+          axisLabelVisible: true,
+          title: "TP3 (4R)",
         }),
       );
     }
@@ -180,7 +241,7 @@ export function LiveChart({ data }: LiveChartProps) {
       chart.timeScale().fitContent();
       lastViewKeyRef.current = viewKey;
     }
-  }, [data]);
+  }, [data, showStructure]);
 
   return <div ref={containerRef} className="chart-container" />;
 }

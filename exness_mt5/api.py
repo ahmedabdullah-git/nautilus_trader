@@ -1,4 +1,4 @@
-"""FastAPI live data & signal server bridging Exness MT5 to the Vite web dashboard."""
+"""FastAPI live data, chart overlays, and multi-pair signal scanner for Exness MT5."""
 
 from __future__ import annotations
 
@@ -18,6 +18,27 @@ from exness_mt5.signal_strategy import (
     backtrack_signals,
     compute_indicators,
 )
+
+
+def _rates_to_df(rates: Any) -> pd.DataFrame:
+    df = pd.DataFrame(rates)
+    df["time_str"] = [
+        datetime.fromtimestamp(int(t), tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
+        for t in df["time"]
+    ]
+    return df
+
+
+def _classify_signal_strength(trend_bull: bool, latest_signal: str, confidence: int) -> str:
+    if latest_signal == "BUY":
+        return "STRONG BUY" if confidence >= 80 else "BUY"
+    if latest_signal == "SELL":
+        return "STRONG SELL" if confidence >= 80 else "SELL"
+    if confidence >= 80:
+        return "STRONG BUY" if trend_bull else "STRONG SELL"
+    if confidence >= 60:
+        return "BUY" if trend_bull else "SELL"
+    return "HOLD"
 
 
 class _MT5LiveBridge:
@@ -72,6 +93,23 @@ class _MT5LiveBridge:
                 "tradeAllowed": bool(getattr(info, "trade_allowed", True)),
             }
 
+    def _mtf_trends_locked(self, mt5: Any, symbol: str, params: SignalParams) -> dict[str, str]:
+        """Compute BULL/BEAR trend bias across M5, M15, and H1."""
+        mtf: dict[str, str] = {}
+        for tf_key in ("M5", "M15", "H1"):
+            mt5_tf = getattr(mt5, MT5_TIMEFRAMES[tf_key], None)
+            if mt5_tf is None:
+                mtf[tf_key] = "FLAT"
+                continue
+            rates = mt5.copy_rates_from_pos(symbol, mt5_tf, 1, 60)
+            if rates is None or len(rates) < 25:
+                mtf[tf_key] = "FLAT"
+                continue
+            df = _rates_to_df(rates)
+            enr = compute_indicators(df, params)
+            mtf[tf_key] = "BULL" if int(enr.iloc[-1]["st_trend"]) == 1 else "BEAR"
+        return mtf
+
     def get_chart_payload(
         self,
         symbol: str,
@@ -88,21 +126,16 @@ class _MT5LiveBridge:
             mt5.symbol_select(symbol, True)
             mt5_tf = getattr(mt5, MT5_TIMEFRAMES[tf_key])
 
-            # Fetch closed bars for non-repainting signals + latest live bar (pos=0)
             closed_rates = mt5.copy_rates_from_pos(symbol, mt5_tf, 1, bars)
             live_rates = mt5.copy_rates_from_pos(symbol, mt5_tf, 0, 1)
             tick = mt5.symbol_info_tick(symbol)
             acct_info = mt5.account_info()
+            mtf = self._mtf_trends_locked(mt5, symbol, params)
 
             if closed_rates is None or len(closed_rates) == 0:
                 raise RuntimeError(f"No bars for {symbol} {tf_key}: {mt5.last_error()}")
 
-        closed_df = pd.DataFrame(closed_rates)
-        closed_df["time_str"] = [
-            datetime.fromtimestamp(int(t), tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
-            for t in closed_df["time"]
-        ]
-
+        closed_df = _rates_to_df(closed_rates)
         enriched = compute_indicators(closed_df, params)
         summary = backtrack_signals(closed_df, symbol=symbol, timeframe=tf_key, params=params)
 
@@ -120,7 +153,6 @@ class _MT5LiveBridge:
             for _, row in closed_df.iterrows()
         ]
 
-        # Append currently forming live bar if newer than last closed bar
         if live_rates is not None and len(live_rates) > 0:
             live_row = live_rates[0]
             live_ts = int(live_row["time"])
@@ -144,15 +176,38 @@ class _MT5LiveBridge:
             {"time": int(row["time"]), "value": float(row["ema_slow"])}
             for _, row in enriched.iterrows()
         ]
+        supertrend = [
+            {
+                "time": int(row["time"]),
+                "value": float(row["supertrend"]),
+                "color": "#00e676" if int(row["st_trend"]) == 1 else "#ff5252",
+            }
+            for _, row in enriched.iterrows()
+        ]
+
+        structure = [
+            {
+                "time": int(row["time"]),
+                "label": str(row["structure"]).replace("BULL_", "").replace("BEAR_", ""),
+                "side": "BULL" if str(row["structure"]).startswith("BULL_") else "BEAR",
+            }
+            for _, row in enriched.iterrows()
+            if str(row["structure"])
+        ]
 
         signals = [
             {
                 "time": int(time_by_str.get(tr.signal.timestamp, candles[-1]["time"])),
                 "timestamp": tr.signal.timestamp,
                 "side": tr.signal.side,
+                "strength": tr.signal.strength,
+                "confidence": int(tr.signal.confidence),
                 "entry": float(tr.signal.entry),
                 "sl": float(tr.signal.sl),
                 "tp": float(tr.signal.tp),
+                "tp1": float(tr.signal.tp1),
+                "tp2": float(tr.signal.tp2),
+                "tp3": float(tr.signal.tp3),
                 "rsi": round(float(tr.signal.rsi), 1),
                 "outcome": tr.outcome,
                 "exitTime": tr.exit_time,
@@ -161,6 +216,13 @@ class _MT5LiveBridge:
             }
             for tr in summary.trades
         ]
+
+        last_row = enriched.iloc[-1]
+        trend_bull = int(last_row["st_trend"]) == 1
+        conf = int(last_row["confidence"])
+        atr_ratio = float(last_row["atr_ratio"])
+        vol_regime = "HIGH" if atr_ratio >= 1.25 else ("LOW" if atr_ratio <= 0.75 else "NORMAL")
+        signal_strength = _classify_signal_strength(trend_bull, summary.latest_signal, conf)
 
         pf = float(summary.profit_factor)
         pf_clean = round(pf, 2) if math.isfinite(pf) else None
@@ -196,7 +258,18 @@ class _MT5LiveBridge:
             "candles": candles,
             "emaFast": ema_fast,
             "emaSlow": ema_slow,
+            "supertrend": supertrend,
+            "structure": structure,
             "signals": signals,
+            "regime": {
+                "trend": "BULL" if trend_bull else "BEAR",
+                "volatility": vol_regime,
+                "atrRatio": round(atr_ratio, 2),
+                "rsi": round(float(last_row["rsi"]), 1),
+                "confidence": conf,
+                "signalStrength": signal_strength,
+                "mtf": mtf,
+            },
             "summary": {
                 "barsAnalyzed": summary.bars_analyzed,
                 "totalSignals": summary.total_signals,
@@ -214,16 +287,77 @@ class _MT5LiveBridge:
             },
         }
 
+    def scan_symbols(
+        self,
+        symbols: list[str],
+        timeframe: str,
+        bars: int,
+        params: SignalParams,
+    ) -> list[dict[str, Any]]:
+        tf_key = timeframe.upper()
+        if tf_key not in MT5_TIMEFRAMES:
+            raise ValueError(f"Unsupported timeframe: {timeframe}")
+
+        results: list[dict[str, Any]] = []
+        with self._lock:
+            mt5 = self._ensure_connected_locked()
+            mt5_tf = getattr(mt5, MT5_TIMEFRAMES[tf_key])
+
+            for sym in symbols:
+                try:
+                    mt5.symbol_select(sym, True)
+                    rates = mt5.copy_rates_from_pos(sym, mt5_tf, 1, bars)
+                    tick = mt5.symbol_info_tick(sym)
+                    if rates is None or len(rates) < 30:
+                        continue
+                    mtf = self._mtf_trends_locked(mt5, sym, params)
+                except Exception:
+                    continue
+
+                df = _rates_to_df(rates)
+                enr = compute_indicators(df, params)
+                summary = backtrack_signals(df, symbol=sym, timeframe=tf_key, params=params)
+                last_row = enr.iloc[-1]
+                trend_bull = int(last_row["st_trend"]) == 1
+                conf = int(last_row["confidence"])
+                strength = _classify_signal_strength(trend_bull, summary.latest_signal, conf)
+                pf = float(summary.profit_factor)
+                pf_clean = round(pf, 2) if math.isfinite(pf) else None
+                last_trade = summary.trades[-1] if summary.trades else None
+
+                results.append(
+                    {
+                        "symbol": sym,
+                        "timeframe": tf_key,
+                        "bid": float(tick.bid) if tick is not None else float(last_row["close"]),
+                        "ask": float(tick.ask) if tick is not None else float(last_row["close"]),
+                        "trend": "BULL" if trend_bull else "BEAR",
+                        "signalStrength": strength,
+                        "confidence": conf,
+                        "rsi": round(float(last_row["rsi"]), 1),
+                        "mtf": mtf,
+                        "winRatePct": round(summary.win_rate_pct, 1),
+                        "profitFactor": pf_clean,
+                        "lastSide": last_trade.signal.side if last_trade else "HOLD",
+                        "lastEntry": float(last_trade.signal.entry) if last_trade else None,
+                        "lastSl": float(last_trade.signal.sl) if last_trade else None,
+                        "lastTp1": float(last_trade.signal.tp1) if last_trade else None,
+                        "lastTp2": float(last_trade.signal.tp2) if last_trade else None,
+                        "lastTp3": float(last_trade.signal.tp3) if last_trade else None,
+                    }
+                )
+        return results
+
 
 def create_app(
     config: ExnessMT5Config | None = None,
     mt5_module: Any | None = None,
 ) -> FastAPI:
-    """Create the FastAPI app serving live Exness MT5 data and signals."""
+    """Create the FastAPI app serving live Exness MT5 data, overlays, and scanner."""
     cfg = config if config is not None else ExnessMT5Config.from_env()
     bridge = _MT5LiveBridge(cfg, mt5_module=mt5_module)
 
-    app = FastAPI(title="Exness MT5 Live Signal API", version="0.1.0")
+    app = FastAPI(title="Exness MT5 Live Signal API", version="0.2.0")
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -261,6 +395,34 @@ def create_app(
                 bars=bars,
                 params=params,
             )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.get("/api/scanner")
+    def scanner(
+        symbols: str = Query("XAUUSDm,EURUSDm,GBPUSDm,USDJPYm,BTCUSDm"),
+        timeframe: str = Query("M15"),
+        bars: int = Query(250, ge=60, le=1000),
+        fast_ema: int = Query(9, ge=2, le=100),
+        slow_ema: int = Query(21, ge=5, le=200),
+        supertrend_mult: float = Query(2.0, ge=0.5, le=6.0),
+    ) -> dict[str, Any]:
+        symbol_list = [s.strip() for s in symbols.split(",") if s.strip()]
+        params = SignalParams(
+            fast_ema=fast_ema,
+            slow_ema=slow_ema,
+            supertrend_mult=supertrend_mult,
+        )
+        try:
+            items = bridge.scan_symbols(
+                symbols=symbol_list,
+                timeframe=timeframe,
+                bars=bars,
+                params=params,
+            )
+            return {"timeframe": timeframe.upper(), "items": items}
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:
