@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 
+from exness_mt5.chart import build_signal_chart
 from exness_mt5.signal_strategy import SignalParams, backtrack_signals, compute_indicators, format_report
 
 
@@ -51,3 +54,17 @@ def test_backtrack_signals_produces_metrics_and_report() -> None:
     report = format_report(summary, recent_count=5)
     assert "EURUSDm (M5)" in report
     assert "Total signals" in report
+
+
+def test_build_signal_chart_writes_html(tmp_path: Path) -> None:
+    df = _make_sine_bars(240)
+    params = SignalParams()
+    enriched = compute_indicators(df, params)
+    summary = backtrack_signals(df, symbol="XAUUSDm", timeframe="M15", params=params)
+    out = build_signal_chart(enriched, summary, tmp_path / "gold.html")
+
+    assert out.is_file()
+    html = out.read_text(encoding="utf-8")
+    assert "XAUUSDm (M15)" in html
+    assert "BUY Signal" in html
+    assert "SELL Signal" in html

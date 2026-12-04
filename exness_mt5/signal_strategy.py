@@ -349,12 +349,32 @@ def main() -> None:
     parser.add_argument("--bars", type=int, default=500, help="Number of historical closed bars")
     parser.add_argument("--recent", type=int, default=10, help="Number of recent signals to print")
     parser.add_argument("--env", default=None, help="Path to .env file")
+    parser.add_argument("--chart", default=None, help="Output path for interactive HTML chart")
+    parser.add_argument("--open", action="store_true", help="Open generated chart in default browser")
     args = parser.parse_args()
 
     cfg = ExnessMT5Config.from_env(args.env)
     df = fetch_exness_bars_df(cfg, symbol=args.symbol, timeframe=args.timeframe, bars=args.bars)
-    summary = backtrack_signals(df, symbol=args.symbol, timeframe=args.timeframe)
+    params = SignalParams()
+    enriched = compute_indicators(df, params)
+    summary = backtrack_signals(df, symbol=args.symbol, timeframe=args.timeframe, params=params)
     print(format_report(summary, recent_count=args.recent))
+
+    if args.chart or args.open:
+        import webbrowser
+        from pathlib import Path
+
+        from exness_mt5.chart import build_signal_chart
+
+        chart_path = (
+            Path(args.chart)
+            if args.chart
+            else Path("logs") / "charts" / f"{args.symbol}_{args.timeframe}.html"
+        )
+        saved = build_signal_chart(enriched, summary, chart_path)
+        print(f"\nChart saved: {saved.resolve()}")
+        if args.open:
+            webbrowser.open(saved.resolve().as_uri())
 
 
 if __name__ == "__main__":
