@@ -34,7 +34,7 @@ const SLOT_SHORT_LABELS: Record<string, string> = {
 
 function formatSlotsBadge(slots?: LiveBotSlot[]): string {
   if (!slots || slots.length === 0) {
-    return "M15 CCI · M15 VWAP · M5 Alligator · M5 Stoch · M1 Stoch (2×SL / 4×TP)";
+    return "M15 CCI · M15 VWAP · M5 Alligator · M1 Stoch (2×SL / 4×TP)";
   }
   const list = slots
     .map((s) => `${s.timeframe} ${SLOT_SHORT_LABELS[s.strategy] ?? s.strategy}`)
@@ -116,6 +116,28 @@ export function LiveBotCard({ bot }: LiveBotCardProps) {
         </CardTitle>
         <div className="flex flex-wrap items-center gap-2">
           <Badge variant="secondary">{formatSlotsBadge(bot.slots)}</Badge>
+          {bot.selectorStatus && (
+            <Badge
+              variant={
+                bot.selectorStatus.m15Consensus === "BUY"
+                  ? "bull"
+                  : bot.selectorStatus.m15Consensus === "SELL"
+                    ? "bear"
+                    : "outline"
+              }
+              title={`Policy D (conf>=${bot.selectorStatus.minConfidence}%): M15 Boss=${bot.selectorStatus.m15Consensus} (ADX ${bot.selectorStatus.m15Adx ?? "--"}, EMA ${bot.selectorStatus.m15EmaBias}, ST ${bot.selectorStatus.m15StTrend})`}
+            >
+              M15 Boss: {bot.selectorStatus.m15Consensus}
+              {bot.selectorStatus.m15Adx !== null
+                ? ` · ADX ${bot.selectorStatus.m15Adx.toFixed(0)}`
+                : ""}
+            </Badge>
+          )}
+          {bot.selectorStatus?.ltfPaused && bot.selectorStatus.ltfCooldownUntilUtc && (
+            <Badge variant="gold" title="90m M1/M5 cooldown after stop-out (M15 stays live)">
+              M1/M5 Cool {bot.selectorStatus.ltfCooldownUntilUtc.slice(11, 16)} UTC
+            </Badge>
+          )}
           {bot.guardStatus?.enabled && (
             <Badge
               variant={bot.guardStatus.blocked ? "bear" : "outline"}

@@ -229,6 +229,17 @@ export interface LiveBotGuardStatus {
   nextEvent: LiveBotGuardEvent | null;
 }
 
+export interface LiveBotSelectorStatus {
+  policy: string;
+  minConfidence: number;
+  m15Consensus: "BUY" | "SELL" | "NEUTRAL";
+  m15Adx: number | null;
+  m15EmaBias: "BUY" | "SELL" | "NEUTRAL";
+  m15StTrend: "BUY" | "SELL" | "NEUTRAL";
+  ltfPaused: boolean;
+  ltfCooldownUntilUtc: string | null;
+}
+
 export interface LiveBotStatus {
   status: "RUNNING" | "HALTED" | "STOPPED";
   haltedReason?: string | null;
@@ -239,6 +250,7 @@ export interface LiveBotStatus {
   leverage?: number | null;
   riskReward?: string;
   guardStatus?: LiveBotGuardStatus;
+  selectorStatus?: LiveBotSelectorStatus;
   slots?: LiveBotSlot[];
   allocatedEquityUsd?: number;
   realizedPnlUsd?: number;
