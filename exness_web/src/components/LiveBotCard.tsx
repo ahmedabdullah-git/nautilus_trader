@@ -11,7 +11,29 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import type { LiveBotPosition, LiveBotStatus } from "@/types";
+import type { LiveBotPosition, LiveBotSlot, LiveBotStatus } from "@/types";
+
+const SLOT_SHORT_LABELS: Record<string, string> = {
+  cci_hook: "CCI",
+  stoch_pullback: "Stoch",
+  vwap_pullback: "VWAP",
+  vidya_macd: "VIDYA+MACD",
+  donchian_vhf: "Donchian+VHF",
+  kama_hma: "KAMA+HMA",
+  ichimoku_tenkan: "Ichimoku",
+};
+
+function formatSlotsBadge(slots?: LiveBotSlot[]): string {
+  if (!slots || slots.length === 0) {
+    return "M15 CCI · M15 VWAP · M5 Stoch · M1 Stoch (2×SL / 4×TP)";
+  }
+  const list = slots
+    .map((s) => `${s.timeframe} ${SLOT_SHORT_LABELS[s.strategy] ?? s.strategy}`)
+    .join(" · ");
+  const sl = slots[0].sl_atr_mult;
+  const tp = slots[0].tp_atr_mult;
+  return `${list} (${sl}×SL / ${tp}×TP)`;
+}
 
 interface LiveBotCardProps {
   bot: LiveBotStatus | null;
@@ -84,7 +106,7 @@ export function LiveBotCard({ bot }: LiveBotCardProps) {
           {bot.leverage ? ` · 1:${bot.leverage}` : ""})
         </CardTitle>
         <div className="flex flex-wrap items-center gap-2">
-          <Badge variant="secondary">M15 VWAP · M5 Ichimoku · M1 VWAP (2×SL / 4×TP)</Badge>
+          <Badge variant="secondary">{formatSlotsBadge(bot.slots)}</Badge>
           <Button
             type="button"
             size="sm"

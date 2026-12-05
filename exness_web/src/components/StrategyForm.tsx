@@ -63,7 +63,7 @@ export function StrategyForm({ values, onApply }: StrategyFormProps) {
 
           <form.Field name="strategy">
             {(field) => (
-              <div className="flex flex-col gap-1 w-40">
+              <div className="flex flex-col gap-1 w-48">
                 <Label htmlFor="strategy">Engine</Label>
                 <select
                   id="strategy"
@@ -71,6 +71,10 @@ export function StrategyForm({ values, onApply }: StrategyFormProps) {
                   onChange={(e) => field.handleChange(e.target.value as StrategyMode)}
                   className="flex h-8 w-full rounded-md border border-input bg-background px-2 py-1 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
+                  <option value="cci_hook">CCI Hook (BTC M15/H1)</option>
+                  <option value="stoch_pullback">Stoch Pullback (BTC All-TF)</option>
+                  <option value="vidya_macd">VIDYA + MACD (Gold M5/M15)</option>
+                  <option value="donchian_vhf">Donchian + VHF (Gold All-TF)</option>
                   <option value="kama_hma">KAMA + HMA + ER (All TF)</option>
                   <option value="ichimoku_tenkan">Ichimoku Tenkan (M1 Scalp)</option>
                   <option value="vwap_pullback">VWAP Pullback (60%+ WR)</option>

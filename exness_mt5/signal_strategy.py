@@ -28,7 +28,7 @@ MT5_TIMEFRAMES: dict[str, str] = {
 class SignalParams:
     """Parameters for the Trend, Mean Reversion, and Hurst Auto signal engines."""
 
-    strategy: str = "trend"  # "kama_hma" | "ichimoku_tenkan" | "vwap_pullback" | "trend" | "mean_reversion" | "hurst_auto"
+    strategy: str = "trend"  # "stoch_pullback" | "cci_hook" | "vidya_macd" | "donchian_vhf" | "kama_hma" | "ichimoku_tenkan" | "vwap_pullback" | "trend" | "mean_reversion" | "hurst_auto"
     use_filters: bool = False  # EMA200 trend gate + ADX chop filter + breakeven
     session_only: bool = False  # Restrict signals to London/NY high-liquidity hours (07:00-17:00 UTC)
     session_start_utc: int = 7
@@ -134,6 +134,23 @@ def _compute_hma(close: pd.Series, period: int = 16) -> pd.Series:
     return _compute_wma(2.0 * _compute_wma(close, half) - _compute_wma(close, period), sqrt_p)
 
 
+def _compute_vidya(close: pd.Series, period: int = 14) -> pd.Series:
+    """Variable Index Dynamic Average (ported from crates/indicators/src/average/vidya.rs)."""
+    c = close.to_numpy(float)
+    vidya = c.copy()
+    alpha = 2.0 / (period + 1.0)
+    diff = np.diff(c, prepend=c[0])
+    up = np.where(diff > 0, diff, 0.0)
+    dn = np.where(diff < 0, -diff, 0.0)
+    for i in range(period, len(c)):
+        su = float(np.sum(up[i - period + 1 : i + 1]))
+        sd = float(np.sum(dn[i - period + 1 : i + 1]))
+        cmo = abs(su - sd) / (su + sd) if (su + sd) > 0 else 0.0
+        sc = alpha * cmo
+        vidya[i] = sc * c[i] + (1.0 - sc) * vidya[i - 1]
+    return pd.Series(vidya, index=close.index)
+
+
 def compute_indicators(df: pd.DataFrame, params: SignalParams) -> pd.DataFrame:
     """Compute EMA, ATR, Supertrend, RSI, and non-repainting BUY/SELL signals."""
     out = df.copy()
@@ -166,6 +183,33 @@ def compute_indicators(df: pd.DataFrame, params: SignalParams) -> pd.DataFrame:
     out["kijun"] = kijun
     out["cloud_top"] = pd.concat([span_a, span_b], axis=1).max(axis=1)
     out["cloud_bot"] = pd.concat([span_a, span_b], axis=1).min(axis=1)
+
+    # Donchian(20) + VHF(28) (ported from dc.rs + vhf.rs)
+    out["dc_high"] = high.shift(1).rolling(20, min_periods=20).max()
+    out["dc_low"] = low.shift(1).rolling(20, min_periods=20).min()
+    vhf_num = (close.rolling(28).max() - close.rolling(28).min()).abs()
+    vhf_den = close.diff().abs().rolling(28).sum().replace(0.0, np.nan)
+    out["vhf"] = (vhf_num / vhf_den).fillna(0.0)
+
+    # VIDYA(14) + MACD(12, 26, 9) (ported from vidya.rs + macd.rs)
+    out["vidya"] = _compute_vidya(close, period=14)
+    macd_line = close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean()
+    macd_sig = macd_line.ewm(span=9, adjust=False).mean()
+    out["macd_hist"] = macd_line - macd_sig
+
+    # Stochastic(14, 3, 3) (ported from stochastics.rs)
+    ll14 = low.rolling(14, min_periods=14).min()
+    hh14 = high.rolling(14, min_periods=14).max()
+    raw_k = 100.0 * (close - ll14) / (hh14 - ll14).replace(0.0, np.nan)
+    out["stoch_k"] = raw_k.rolling(3).mean().fillna(50.0)
+    out["stoch_d"] = out["stoch_k"].rolling(3).mean().fillna(50.0)
+
+    # CCI(20) (ported from cci.rs)
+    tp_sma = typical.rolling(20, min_periods=20).mean()
+    mad = typical.rolling(20, min_periods=20).apply(
+        lambda x: float(np.mean(np.abs(x - np.mean(x)))), raw=True
+    )
+    out["cci"] = ((typical - tp_sma) / (0.015 * mad.replace(0.0, np.nan))).fillna(0.0)
 
     prev_close = close.shift(1)
     tr = pd.concat(
@@ -408,6 +452,75 @@ def compute_indicators(df: pd.DataFrame, params: SignalParams) -> pd.DataFrame:
         & out["rsi"].between(32.0, 55.0)
     )
 
+    # 6) Stochastic Pullback in Trend (BTC M1/M5/M30/H1 all-TF winner)
+    stoch_bull_trig = (
+        (out["ema_50"] > out["ema_200"])
+        & (out["stoch_k"].shift(1) < 30.0)
+        & (out["stoch_k"] > out["stoch_d"])
+        & (out["stoch_k"].shift(1) <= out["stoch_d"].shift(1))
+        & (close > open_s)
+        & candle_ok
+    )
+    stoch_bear_trig = (
+        (out["ema_50"] < out["ema_200"])
+        & (out["stoch_k"].shift(1) > 70.0)
+        & (out["stoch_k"] < out["stoch_d"])
+        & (out["stoch_k"].shift(1) >= out["stoch_d"].shift(1))
+        & (close < open_s)
+        & candle_ok
+    )
+
+    # 7) CCI Hook Pullback in Trend (BTC M15/H1 top PF winner)
+    cci_bull_trig = (
+        (out["ema_50"] > out["ema_200"])
+        & (out["cci"].shift(1) <= -100.0)
+        & (out["cci"] > -100.0)
+        & (close > open_s)
+        & candle_ok
+    )
+    cci_bear_trig = (
+        (out["ema_50"] < out["ema_200"])
+        & (out["cci"].shift(1) >= 100.0)
+        & (out["cci"] < 100.0)
+        & (close < open_s)
+        & candle_ok
+    )
+
+    # 8) VIDYA + MACD Histogram Turn (Gold M5/M15 day-trading #1 winner)
+    vidya_bull_trig = (
+        (out["vidya"] > out["ema_200"])
+        & (close > out["vidya"])
+        & (out["macd_hist"] > 0.0)
+        & (out["macd_hist"].shift(1) <= 0.0)
+        & (close > open_s)
+        & candle_ok
+    )
+    vidya_bear_trig = (
+        (out["vidya"] < out["ema_200"])
+        & (close < out["vidya"])
+        & (out["macd_hist"] < 0.0)
+        & (out["macd_hist"].shift(1) >= 0.0)
+        & (close < open_s)
+        & candle_ok
+    )
+
+    # 9) Donchian Breakout + VHF Trend Filter (Gold all-TF breakout winner)
+    vhf_min = 0.40 if params.use_filters else 0.35
+    dc_bull_trig = (
+        (close > out["ema_200"])
+        & (close > out["dc_high"])
+        & (out["vhf"] >= vhf_min)
+        & (close > open_s)
+        & candle_ok
+    )
+    dc_bear_trig = (
+        (close < out["ema_200"])
+        & (close < out["dc_low"])
+        & (out["vhf"] >= vhf_min)
+        & (close < open_s)
+        & candle_ok
+    )
+
     strat = params.strategy.lower()
     warmup = max(params.slow_ema, params.atr_period, params.rsi_period, params.mr_window, 78)
     signal = np.full(n, "HOLD", dtype=object)
@@ -428,7 +541,27 @@ def compute_indicators(df: pd.DataFrame, params: SignalParams) -> pd.DataFrame:
     for i in range(warmup, n):
         if not bool(session_ok[i]):
             continue
-        if strat == "kama_hma":
+        if strat == "stoch_pullback":
+            if bool(stoch_bull_trig.iloc[i]):
+                signal[i] = "BUY"
+            elif bool(stoch_bear_trig.iloc[i]):
+                signal[i] = "SELL"
+        elif strat == "cci_hook":
+            if bool(cci_bull_trig.iloc[i]):
+                signal[i] = "BUY"
+            elif bool(cci_bear_trig.iloc[i]):
+                signal[i] = "SELL"
+        elif strat == "vidya_macd":
+            if bool(vidya_bull_trig.iloc[i]):
+                signal[i] = "BUY"
+            elif bool(vidya_bear_trig.iloc[i]):
+                signal[i] = "SELL"
+        elif strat == "donchian_vhf":
+            if bool(dc_bull_trig.iloc[i]):
+                signal[i] = "BUY"
+            elif bool(dc_bear_trig.iloc[i]):
+                signal[i] = "SELL"
+        elif strat == "kama_hma":
             if bool(kama_bull_trig.iloc[i]):
                 signal[i] = "BUY"
             elif bool(kama_bear_trig.iloc[i]):
@@ -485,7 +618,15 @@ def backtrack_signals(
     active_sl: float = 0.0
     strat_key = cfg.strategy.lower()
     is_mr = strat_key == "mean_reversion"
-    is_pullback = strat_key in ("vwap_pullback", "kama_hma", "ichimoku_tenkan")
+    is_pullback = strat_key in (
+        "vwap_pullback",
+        "kama_hma",
+        "ichimoku_tenkan",
+        "stoch_pullback",
+        "cci_hook",
+        "vidya_macd",
+        "donchian_vhf",
+    )
     # Pullback engines use strict 1:2 RR (2.0x ATR SL / 4.0x ATR TP) + 3-bar cooldown
     effective_sl_mult = 2.0 if is_pullback else cfg.sl_atr_mult
     effective_tp_mult = 4.0 if is_pullback else (cfg.tp1_atr_mult if is_mr else cfg.tp_atr_mult)
