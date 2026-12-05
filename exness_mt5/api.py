@@ -94,14 +94,12 @@ def _rates_to_df(rates: Any) -> pd.DataFrame:
 
 
 def _classify_signal_strength(trend_bull: bool, latest_signal: str, confidence: int) -> str:
+    """Return actual engine entry signal strength; never fabricate BUY/SELL when engine says HOLD."""
+    _ = trend_bull
     if latest_signal == "BUY":
         return "STRONG BUY" if confidence >= 80 else "BUY"
     if latest_signal == "SELL":
         return "STRONG SELL" if confidence >= 80 else "SELL"
-    if confidence >= 80:
-        return "STRONG BUY" if trend_bull else "STRONG SELL"
-    if confidence >= 60:
-        return "BUY" if trend_bull else "SELL"
     return "HOLD"
 
 

@@ -51,9 +51,12 @@ export function GoldTimeframeMatrix({
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-bold tracking-wide">{item.timeframe}</span>
-                <Badge variant={isBuy ? "bull" : isSell ? "bear" : "outline"}>
-                  {item.signalStrength}
-                </Badge>
+                <div className="flex items-center gap-1">
+                  <Badge variant={item.trend === "BULL" ? "bull" : "bear"}>{item.trend}</Badge>
+                  <Badge variant={isBuy ? "bull" : isSell ? "bear" : "outline"}>
+                    {item.signalStrength}
+                  </Badge>
+                </div>
               </div>
 
               <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-secondary">

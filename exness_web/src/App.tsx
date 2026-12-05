@@ -305,11 +305,32 @@ export function App() {
                           ? "text-emerald-400"
                           : data.regime.signalStrength.includes("SELL")
                             ? "text-rose-400"
-                            : "text-muted-foreground"
+                            : "text-amber-300"
                       }
                     >
-                      {data.regime.signalStrength} ({data.regime.confidence}%)
+                      {data.regime.signalStrength}
                     </span>
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-muted-foreground">
+                    Bias:{" "}
+                    <span
+                      className={
+                        data.regime.trend === "BULL"
+                          ? "font-semibold text-emerald-400"
+                          : "font-semibold text-rose-400"
+                      }
+                    >
+                      {data.regime.trend} ({data.regime.confidence}%)
+                    </span>
+                    {data.signals.length > 0 && (
+                      <>
+                        {" "}
+                        · Last:{" "}
+                        <span className="font-mono text-foreground">
+                          {data.signals[data.signals.length - 1].side}
+                        </span>
+                      </>
+                    )}
                   </div>
                 </CardContent>
               </Card>
