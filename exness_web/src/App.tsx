@@ -31,10 +31,10 @@ const TIMEFRAMES = ["M1", "M5", "M15", "M30", "H1", "H4"];
 
 export function App() {
   const [symbol, setSymbol] = useState<SupportedSymbol>("BTCUSDm");
-  const [timeframe, setTimeframe] = useState("M5");
+  const [timeframe, setTimeframe] = useState("M15");
   const [params, setParams] = useState<StrategyFormValues>({
     ...DEFAULT_STRATEGY_PARAMS,
-    strategy: "ichimoku_tenkan",
+    strategy: "vwap_pullback",
   });
   const [showStructure, setShowStructure] = useState(true);
   const [livePolling, setLivePolling] = useState(true);

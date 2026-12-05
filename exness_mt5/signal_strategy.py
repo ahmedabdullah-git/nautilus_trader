@@ -486,9 +486,9 @@ def backtrack_signals(
     strat_key = cfg.strategy.lower()
     is_mr = strat_key == "mean_reversion"
     is_pullback = strat_key in ("vwap_pullback", "kama_hma", "ichimoku_tenkan")
-    # Pullback engines use 2.0x ATR SL (noise buffer) + 1.5x ATR TP + 3-bar cooldown
+    # Pullback engines use strict 1:2 RR (2.0x ATR SL / 4.0x ATR TP) + 3-bar cooldown
     effective_sl_mult = 2.0 if is_pullback else cfg.sl_atr_mult
-    effective_tp_mult = cfg.tp1_atr_mult if (is_mr or is_pullback) else cfg.tp_atr_mult
+    effective_tp_mult = 4.0 if is_pullback else (cfg.tp1_atr_mult if is_mr else cfg.tp_atr_mult)
     cooldown = 3 if is_pullback else 0
     last_exit_idx = -cooldown
 

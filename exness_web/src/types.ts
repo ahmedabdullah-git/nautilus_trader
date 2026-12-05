@@ -177,6 +177,8 @@ export interface LiveBotStatus {
   budgetUsd?: number;
   maxDrawdownUsd?: number;
   lotSize?: number;
+  leverage?: number | null;
+  riskReward?: string;
   allocatedEquityUsd?: number;
   realizedPnlUsd?: number;
   floatingPnlUsd?: number;
