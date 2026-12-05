@@ -33,6 +33,7 @@ export function LiveChart({ data, liveCandle, openPosition, showStructure }: Liv
   const priceLinesRef = useRef<IPriceLine[]>([]);
   const posLinesRef = useRef<IPriceLine[]>([]);
   const lastViewKeyRef = useRef<string>("");
+  const lastBarTimeRef = useRef<number>(0);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -151,6 +152,8 @@ export function LiveChart({ data, liveCandle, openPosition, showStructure }: Liv
         close: c.close,
       })),
     );
+    lastBarTimeRef.current =
+      data.candles.length > 0 ? data.candles[data.candles.length - 1].time : 0;
 
     supertrendSeries.setData(
       data.supertrend.map((p) => ({
@@ -247,17 +250,23 @@ export function LiveChart({ data, liveCandle, openPosition, showStructure }: Liv
     }
   }, [data, showStructure]);
 
-  // Real-time 250ms live candle tick update (zero gap between MT5 and chart)
+  // Real-time 250ms live candle tick update (guarded against older/mismatched timestamps)
   useEffect(() => {
     const candleSeries = candleSeriesRef.current;
-    if (!candleSeries || !liveCandle) return;
-    candleSeries.update({
-      time: liveCandle.time as UTCTimestamp,
-      open: liveCandle.open,
-      high: liveCandle.high,
-      low: liveCandle.low,
-      close: liveCandle.close,
-    });
+    if (!candleSeries || !liveCandle || lastBarTimeRef.current === 0) return;
+    if (liveCandle.time < lastBarTimeRef.current) return;
+    try {
+      candleSeries.update({
+        time: liveCandle.time as UTCTimestamp,
+        open: liveCandle.open,
+        high: liveCandle.high,
+        low: liveCandle.low,
+        close: liveCandle.close,
+      });
+      lastBarTimeRef.current = liveCandle.time;
+    } catch {
+      // Ignore transient out-of-order frame during timeframe/symbol switch
+    }
   }, [liveCandle]);
 
   // Draw live open MT5 position Entry / SL / TP directly on the chart
