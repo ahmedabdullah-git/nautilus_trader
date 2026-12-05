@@ -59,6 +59,39 @@ class NewsEvent:
         return self.event_utc + timedelta(minutes=self.post_minutes)
 
 
+BOT_CONTROLS_FILE = Path("logs") / "bot_controls.json"
+
+
+def read_guards_enabled(default: bool = True, controls_path: Path | None = BOT_CONTROLS_FILE) -> bool:
+    """Read live runtime market-guards toggle override from disk if present."""
+    if controls_path is None or not controls_path.is_file():
+        return default
+    try:
+        data = json.loads(controls_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and "guardsEnabled" in data:
+            return bool(data["guardsEnabled"])
+    except Exception:
+        pass
+    return default
+
+
+def write_guards_enabled(enabled: bool, controls_path: Path = BOT_CONTROLS_FILE) -> dict[str, Any]:
+    """Persist runtime market-guards ON/OFF toggle for running live Demo bots."""
+    controls_path.parent.mkdir(parents=True, exist_ok=True)
+    payload: dict[str, Any] = {}
+    if controls_path.is_file():
+        try:
+            existing = json.loads(controls_path.read_text(encoding="utf-8"))
+            if isinstance(existing, dict):
+                payload.update(existing)
+        except Exception:
+            pass
+    payload["guardsEnabled"] = bool(enabled)
+    payload["updatedAt"] = datetime.now(tz=timezone.utc).isoformat()
+    controls_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return payload
+
+
 @dataclass(frozen=True)
 class MarketGuardConfig:
     """Thresholds for macro blackout and real-time spread/ATR shock protection."""
@@ -74,6 +107,7 @@ class MarketGuardConfig:
     fetch_live_calendar: bool = True
     calendar_refresh_seconds: int = 21600  # 6 hours
     custom_events_path: Path = Path("exness_mt5") / "news_events.json"
+    controls_path: Path | None = None
 
 
 def default_max_spread(symbol: str) -> float:
@@ -250,7 +284,10 @@ class MarketGuards:
         bar_range_atr_ratio: float | None = None,
     ) -> dict[str, Any]:
         """Return guard status dict; `blocked=True` pauses new entries while leaving open trades alone."""
-        if not self.config.enabled:
+        is_enabled = read_guards_enabled(self.config.enabled, self.config.controls_path)
+        if not is_enabled:
+            self._cooldown_until_utc = None
+            self._cooldown_reason = None
             return {
                 "enabled": False,
                 "blocked": False,

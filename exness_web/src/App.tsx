@@ -1,4 +1,4 @@
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Activity,
   Bitcoin,
@@ -23,6 +23,7 @@ import {
   fetchMarketChart,
   fetchMarketOverview,
   SUPPORTED_PAIRS,
+  toggleBotGuards,
   type SupportedSymbol,
 } from "@/lib/api";
 import type {
@@ -115,11 +116,19 @@ export function App() {
     placeholderData: keepPreviousData,
   });
 
+  const queryClient = useQueryClient();
   const botQuery = useQuery({
     queryKey: ["live-bot-status"],
     queryFn: fetchBotStatus,
     refetchInterval: livePolling ? 3000 : false,
     placeholderData: keepPreviousData,
+  });
+
+  const guardMutation = useMutation({
+    mutationFn: (enabled: boolean) => toggleBotGuards(enabled),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["live-bot-status"] });
+    },
   });
 
   const data = chartQuery.data ?? null;
@@ -276,7 +285,11 @@ export function App() {
         />
 
         <div className="flex min-w-0 flex-col gap-3">
-          <LiveBotCard bot={mergedBot} />
+          <LiveBotCard
+            bot={mergedBot}
+            onToggleGuards={(enabled) => guardMutation.mutate(enabled)}
+            togglingGuards={guardMutation.isPending}
+          />
 
           <StrategyForm values={params} onApply={setParams} />
 

@@ -61,3 +61,18 @@ export async function fetchBotStatus(): Promise<LiveBotStatus> {
   }
   return (await res.json()) as LiveBotStatus;
 }
+
+export async function toggleBotGuards(
+  enabled: boolean,
+): Promise<{ ok: boolean; guardsEnabled: boolean; updatedAt: string }> {
+  const res = await fetch("/api/bot/guards", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ enabled }),
+  });
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(body || `HTTP ${res.status}`);
+  }
+  return (await res.json()) as { ok: boolean; guardsEnabled: boolean; updatedAt: string };
+}

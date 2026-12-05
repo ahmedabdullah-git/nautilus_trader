@@ -5,6 +5,7 @@ import {
   History,
   ShieldAlert,
   ShieldCheck,
+  ShieldOff,
   Target,
 } from "lucide-react";
 import { useState } from "react";
@@ -46,6 +47,8 @@ function formatSlotsBadge(slots?: LiveBotSlot[]): string {
 
 interface LiveBotCardProps {
   bot: LiveBotStatus | null;
+  onToggleGuards?: (enabled: boolean) => void;
+  togglingGuards?: boolean;
 }
 
 function positionStats(pos: LiveBotPosition, currentPrice: number | null) {
@@ -65,7 +68,7 @@ function positionStats(pos: LiveBotPosition, currentPrice: number | null) {
   return { riskUsd, rewardUsd, rr, progressPct };
 }
 
-export function LiveBotCard({ bot }: LiveBotCardProps) {
+export function LiveBotCard({ bot, onToggleGuards, togglingGuards }: LiveBotCardProps) {
   const [showHistory, setShowHistory] = useState(false);
   const [historyScope, setHistoryScope] = useState<"bot" | "all">("bot");
 
@@ -163,23 +166,40 @@ export function LiveBotCard({ bot }: LiveBotCardProps) {
               M1/M5 Cool {bot.selectorStatus.ltfCooldownUntilUtc.slice(11, 16)} UTC
             </Badge>
           )}
-          {bot.guardStatus?.enabled && (
-            <Badge
-              variant={bot.guardStatus.blocked ? "bear" : "outline"}
-              className="flex items-center gap-1"
+          {bot.guardStatus && (
+            <Button
+              type="button"
+              size="sm"
+              disabled={togglingGuards}
+              variant={
+                !bot.guardStatus.enabled
+                  ? "outline"
+                  : bot.guardStatus.blocked
+                    ? "destructive"
+                    : "outline"
+              }
+              onClick={() => onToggleGuards?.(!bot.guardStatus?.enabled)}
               title={
-                bot.guardStatus.blocked
-                  ? (bot.guardStatus.reason ?? "Guard active")
-                  : `News + Vol guards armed (max spread $${bot.guardStatus.maxSpreadPrice}, max ${bot.guardStatus.maxAtrRatio}x ATR)`
+                !bot.guardStatus.enabled
+                  ? "Safety guards OFF (news blackout & spread/ATR shock breaker disabled). Click to turn ON."
+                  : bot.guardStatus.blocked
+                    ? `${bot.guardStatus.reason ?? "Guard active"} — Click to disable guards`
+                    : `Guards ARMED (max spread $${bot.guardStatus.maxSpreadPrice}, max ${bot.guardStatus.maxAtrRatio}x ATR) — Click to turn OFF`
               }
             >
-              {bot.guardStatus.blocked ? (
-                <ShieldAlert className="h-3 w-3" />
+              {!bot.guardStatus.enabled ? (
+                <ShieldOff className="h-3.5 w-3.5 text-muted-foreground" />
+              ) : bot.guardStatus.blocked ? (
+                <ShieldAlert className="h-3.5 w-3.5" />
               ) : (
-                <ShieldCheck className="h-3 w-3 text-emerald-400" />
+                <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
               )}
-              {bot.guardStatus.blocked ? "GUARD PAUSE" : "Guards: ARMED"}
-            </Badge>
+              {!bot.guardStatus.enabled
+                ? "Guards: OFF"
+                : bot.guardStatus.blocked
+                  ? "GUARD PAUSE"
+                  : "Guards: ON"}
+            </Button>
           )}
           <Button
             type="button"

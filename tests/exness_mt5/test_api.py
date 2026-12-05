@@ -103,3 +103,22 @@ def test_classify_signal_strength_respects_hold() -> None:
     assert _classify_signal_strength(True, "BUY", 85) == "STRONG BUY"
     assert _classify_signal_strength(True, "BUY", 65) == "BUY"
     assert _classify_signal_strength(False, "SELL", 85) == "STRONG SELL"
+
+
+def test_toggle_bot_guards_endpoint(tmp_path, monkeypatch) -> None:
+    import exness_mt5.api as api_mod
+
+    monkeypatch.setattr(api_mod, "BOT_CONTROLS_FILE", tmp_path / "bot_controls.json")
+    app = create_app(config=ExnessMT5Config(), mt5_module=FakeLiveMT5())
+    client = TestClient(app)
+
+    r_off = client.post("/api/bot/guards", json={"enabled": False})
+    assert r_off.status_code == 200
+    assert r_off.json()["guardsEnabled"] is False
+
+    r_on = client.post("/api/bot/guards", json={"enabled": True})
+    assert r_on.status_code == 200
+    assert r_on.json()["guardsEnabled"] is True
+
+    r_bad = client.post("/api/bot/guards", json={"enabled": "yes"})
+    assert r_bad.status_code == 400
