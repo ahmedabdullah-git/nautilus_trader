@@ -73,6 +73,7 @@ export function StrategyForm({ values, onApply }: StrategyFormProps) {
                 >
                   <option value="cci_hook">CCI Hook (BTC M15/H1)</option>
                   <option value="stoch_pullback">Stoch Pullback (BTC All-TF)</option>
+                  <option value="alligator_aroon_adx">Alligator + Aroon + ADX (BTC M5)</option>
                   <option value="vidya_macd">VIDYA + MACD (Gold M5/M15)</option>
                   <option value="donchian_vhf">Donchian + VHF (Gold All-TF)</option>
                   <option value="kama_hma">KAMA + HMA + ER (All TF)</option>

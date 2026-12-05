@@ -13,6 +13,7 @@ from typing import Any
 import pandas as pd
 
 from exness_mt5.config import ExnessMT5Config
+from exness_mt5.market_guards import MarketGuardConfig, MarketGuards
 from exness_mt5.signal_strategy import (
     MT5_TIMEFRAMES,
     SignalParams,
@@ -42,6 +43,7 @@ class StrategySlot:
 DEFAULT_BTC_SLOTS: tuple[StrategySlot, ...] = (
     StrategySlot(timeframe="M15", strategy="cci_hook", sl_atr_mult=2.0, tp_atr_mult=4.0),
     StrategySlot(timeframe="M15", strategy="vwap_pullback", sl_atr_mult=2.0, tp_atr_mult=4.0),
+    StrategySlot(timeframe="M5", strategy="alligator_aroon_adx", sl_atr_mult=2.0, tp_atr_mult=4.0),
     StrategySlot(timeframe="M5", strategy="stoch_pullback", sl_atr_mult=2.0, tp_atr_mult=4.0),
     StrategySlot(timeframe="M1", strategy="stoch_pullback", sl_atr_mult=2.0, tp_atr_mult=4.0),
 )
@@ -72,6 +74,7 @@ class LiveBotConfig:
     flat_hour_utc: int = 20
     flat_minute_utc: int = 30
     slots: tuple[StrategySlot, ...] = DEFAULT_BTC_SLOTS
+    guards: MarketGuardConfig = MarketGuardConfig()
 
 
 class DemoLiveTrader:
@@ -84,12 +87,19 @@ class DemoLiveTrader:
         mt5_module: Any | None = None,
         state_path: Path | None = None,
         events_path: Path | None = None,
+        market_guards: MarketGuards | None = None,
     ) -> None:
         self.mt5_config = mt5_config
         self.bot_config = bot_config if bot_config is not None else LiveBotConfig()
         self._mt5 = mt5_module
         self.state_path = state_path if state_path is not None else STATE_FILE
         self.events_path = events_path if events_path is not None else EVENTS_FILE
+        self.market_guards = (
+            market_guards
+            if market_guards is not None
+            else MarketGuards(self.bot_config.symbol, self.bot_config.guards)
+        )
+        self._last_guard_reason: str | None = None
         self.started_at_ts = int(time.time())
         self.started_at_iso = datetime.now(tz=timezone.utc).isoformat()
         self.recent_events: list[dict[str, Any]] = []
@@ -360,8 +370,32 @@ class DemoLiveTrader:
         self._log_event(payload)
         return payload
 
+    def _latest_bar_atr_ratio(self) -> float | None:
+        """Compute latest closed M5 candle range / ATR(14) to detect unscheduled shock bars."""
+        mt5_tf = getattr(self.mt5, MT5_TIMEFRAMES["M5"], None)
+        if mt5_tf is None:
+            return None
+        rates = self.mt5.copy_rates_from_pos(self.bot_config.symbol, mt5_tf, 1, 25)
+        if rates is None or len(rates) < 16:
+            return None
+        df = pd.DataFrame(rates)
+        high = df["high"].astype(float)
+        low = df["low"].astype(float)
+        close = df["close"].astype(float)
+        prev_close = close.shift(1)
+        tr = pd.concat(
+            [high - low, (high - prev_close).abs(), (low - prev_close).abs()],
+            axis=1,
+        ).max(axis=1)
+        # Compare latest closed bar against prior 14-bar ATR so the shock bar itself doesn't dilute ATR
+        prior_atr = float(tr.iloc[:-1].ewm(alpha=1.0 / 14.0, adjust=False).mean().iloc[-1])
+        if prior_atr <= 0:
+            return None
+        latest_range = float(high.iloc[-1] - low.iloc[-1])
+        return latest_range / prior_atr
+
     def step(self, now_utc: datetime | None = None) -> dict[str, Any]:
-        """Run one poll cycle: sync MT5 state, enforce $100 drawdown & day-trade rules, evaluate bars."""
+        """Run one poll cycle: sync MT5 state, enforce $100 drawdown, day-trade & macro/shock guards."""
         now = now_utc if now_utc is not None else datetime.now(tz=timezone.utc)
         positions = self._get_bot_positions()
 
@@ -396,8 +430,32 @@ class DemoLiveTrader:
             )
             self._log_event({"event": "HALTED", "reason": self.halted_reason})
 
-        # Evaluate slots in priority order when flat, not halted, and inside day-trade window
-        entry_allowed = self._is_entry_window_open(now)
+        tick = self.mt5.symbol_info_tick(self.bot_config.symbol)
+        spread_price = (
+            max(0.0, float(tick.ask) - float(tick.bid))
+            if tick is not None and hasattr(tick, "ask") and hasattr(tick, "bid")
+            else None
+        )
+        bar_atr_ratio = self._latest_bar_atr_ratio()
+        guard_status = self.market_guards.evaluate(
+            now,
+            spread_price=spread_price,
+            bar_range_atr_ratio=bar_atr_ratio,
+        )
+        if guard_status["blocked"] and guard_status["reason"] != self._last_guard_reason:
+            self._last_guard_reason = guard_status["reason"]
+            self._log_event(
+                {
+                    "event": "GUARD_BLOCKED",
+                    "reason": guard_status["reason"],
+                    "blockedUntilUtc": guard_status["blockedUntilUtc"],
+                }
+            )
+        elif not guard_status["blocked"]:
+            self._last_guard_reason = None
+
+        # Evaluate slots in priority order when flat, not halted, inside session, and guards clear
+        entry_allowed = self._is_entry_window_open(now) and not bool(guard_status["blocked"])
         if self.halted_reason is None and entry_allowed and len(positions) < self.bot_config.max_open_positions:
             for slot in self.bot_config.slots:
                 sig = self._evaluate_slot(slot)
@@ -406,14 +464,13 @@ class DemoLiveTrader:
                     positions = self._get_bot_positions()
                     break
         else:
-            # Advance bar trackers without trading while already in a position or outside session
+            # Advance bar trackers without trading while in a position, outside session, or guard-paused
             for slot in self.bot_config.slots:
                 mt5_tf = getattr(self.mt5, MT5_TIMEFRAMES[slot.timeframe])
                 rates = self.mt5.copy_rates_from_pos(self.bot_config.symbol, mt5_tf, 1, 2)
                 if rates is not None and len(rates) > 0:
                     self.last_bar_time[f"{slot.timeframe}:{slot.strategy}"] = int(rates[-1]["time"])
 
-        tick = self.mt5.symbol_info_tick(self.bot_config.symbol)
         acct = self.mt5.account_info()
         open_pos_list = [
             {
@@ -468,6 +525,7 @@ class DemoLiveTrader:
             "winRatePct": round(win_rate_pct, 1),
             "bid": float(tick.bid) if tick is not None else None,
             "ask": float(tick.ask) if tick is not None else None,
+            "guardStatus": guard_status,
             "slots": [asdict(s) for s in self.bot_config.slots],
             "openPositions": open_pos_list,
             "closedDeals": closed_deals[-20:],
