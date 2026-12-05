@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import numpy as np
 from fastapi.testclient import TestClient
 
-from exness_mt5.api import create_app
+from exness_mt5.api import _classify_signal_strength, create_app
 from exness_mt5.config import ExnessMT5Config
 
 
@@ -95,3 +95,11 @@ def test_api_health_and_chart_endpoints() -> None:
     btc_items = btc_overview.json()["items"]
     assert len(btc_items) == 2
     assert btc_items[0]["symbol"] == "BTCUSDm"
+
+
+def test_classify_signal_strength_respects_hold() -> None:
+    assert _classify_signal_strength(True, "HOLD", 95) == "HOLD"
+    assert _classify_signal_strength(False, "HOLD", 95) == "HOLD"
+    assert _classify_signal_strength(True, "BUY", 85) == "STRONG BUY"
+    assert _classify_signal_strength(True, "BUY", 65) == "BUY"
+    assert _classify_signal_strength(False, "SELL", 85) == "STRONG SELL"

@@ -406,6 +406,7 @@ def compute_indicators(df: pd.DataFrame, params: SignalParams) -> pd.DataFrame:
     ema21_bear = (out["ema_slow"] < out["ema_50"]) if params.use_filters else True
     vwap_bull_trig = (
         (out["ema_50"] > out["ema_200"])
+        & (close > out["ema_200"])
         & ema21_bull
         & (low <= out["vwap_50"])
         & (close > out["vwap_50"])
@@ -415,6 +416,7 @@ def compute_indicators(df: pd.DataFrame, params: SignalParams) -> pd.DataFrame:
     )
     vwap_bear_trig = (
         (out["ema_50"] < out["ema_200"])
+        & (close < out["ema_200"])
         & ema21_bear
         & (high >= out["vwap_50"])
         & (close < out["vwap_50"])
@@ -469,9 +471,10 @@ def compute_indicators(df: pd.DataFrame, params: SignalParams) -> pd.DataFrame:
         & out["rsi"].between(32.0, 55.0)
     )
 
-    # 6) Stochastic Pullback in Trend (BTC M1/M5/M30/H1 all-TF winner)
+    # 6) Stochastic Pullback in Trend (BTC M1/M5/M30/H1 all-TF winner; price must agree with EMA200)
     stoch_bull_trig = (
         (out["ema_50"] > out["ema_200"])
+        & (close > out["ema_200"])
         & (out["stoch_k"].shift(1) < 30.0)
         & (out["stoch_k"] > out["stoch_d"])
         & (out["stoch_k"].shift(1) <= out["stoch_d"].shift(1))
@@ -480,6 +483,7 @@ def compute_indicators(df: pd.DataFrame, params: SignalParams) -> pd.DataFrame:
     )
     stoch_bear_trig = (
         (out["ema_50"] < out["ema_200"])
+        & (close < out["ema_200"])
         & (out["stoch_k"].shift(1) > 70.0)
         & (out["stoch_k"] < out["stoch_d"])
         & (out["stoch_k"].shift(1) >= out["stoch_d"].shift(1))
@@ -487,9 +491,10 @@ def compute_indicators(df: pd.DataFrame, params: SignalParams) -> pd.DataFrame:
         & candle_ok
     )
 
-    # 7) CCI Hook Pullback in Trend (BTC M15/H1 top PF winner)
+    # 7) CCI Hook Pullback in Trend (BTC M15/H1 top PF winner; price must agree with EMA200)
     cci_bull_trig = (
         (out["ema_50"] > out["ema_200"])
+        & (close > out["ema_200"])
         & (out["cci"].shift(1) <= -100.0)
         & (out["cci"] > -100.0)
         & (close > open_s)
@@ -497,6 +502,7 @@ def compute_indicators(df: pd.DataFrame, params: SignalParams) -> pd.DataFrame:
     )
     cci_bear_trig = (
         (out["ema_50"] < out["ema_200"])
+        & (close < out["ema_200"])
         & (out["cci"].shift(1) >= 100.0)
         & (out["cci"] < 100.0)
         & (close < open_s)

@@ -85,3 +85,13 @@ def test_kama_hma_and_ichimoku_strategies_run() -> None:
         summary = backtrack_signals(df, symbol="XAUUSDm", timeframe="M1", params=SignalParams(strategy=strat))
         assert summary.bars_analyzed == 260
         assert summary.latest_signal in ("BUY", "SELL", "HOLD")
+
+
+def test_pullback_engines_never_trade_against_ema200() -> None:
+    df = _make_sine_bars(320)
+    for strat in ("stoch_pullback", "cci_hook", "vwap_pullback"):
+        enr = compute_indicators(df, SignalParams(strategy=strat))
+        buys = enr[enr["signal"] == "BUY"]
+        sells = enr[enr["signal"] == "SELL"]
+        assert (buys["close"] > buys["ema_200"]).all()
+        assert (sells["close"] < sells["ema_200"]).all()
