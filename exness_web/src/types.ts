@@ -93,6 +93,8 @@ export interface BacktestSummaryPayload {
   losses: number;
   winRatePct: number;
   netPnlPrice: number;
+  netPnlPct?: number;
+  spreadDeducted?: number;
   profitFactor: number | null;
   latestBarTime: string;
   latestClose: number;
@@ -182,7 +184,10 @@ export interface LiveBotHistoryTrade {
   openTime: string;
   closeTime: string;
   closeTs: number;
+  grossProfitUsd?: number;
+  feesUsd?: number;
   profitUsd: number;
+  roiPct?: number;
   outcome: "WIN" | "LOSS" | "BE";
   tag: string;
   timeframe?: string;
@@ -201,8 +206,13 @@ export interface LiveBotStatus {
   riskReward?: string;
   allocatedEquityUsd?: number;
   realizedPnlUsd?: number;
+  realizedPnlPct?: number;
   floatingPnlUsd?: number;
+  floatingPnlPct?: number;
   totalPnlUsd?: number;
+  totalPnlPct?: number;
+  totalFeesUsd?: number;
+  spreadUsdPerTrade?: number;
   closedTrades?: number;
   wins?: number;
   losses?: number;

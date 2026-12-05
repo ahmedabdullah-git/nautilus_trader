@@ -138,6 +138,18 @@ export function App() {
         totalPnlUsd: wsSnap
           ? Number(((botQuery.data.realizedPnlUsd ?? 0) + wsSnap.floatingPnlUsd).toFixed(4))
           : botQuery.data.totalPnlUsd,
+        totalPnlPct: wsSnap
+          ? Number(
+              (
+                (((botQuery.data.realizedPnlUsd ?? 0) + wsSnap.floatingPnlUsd) /
+                  (botQuery.data.budgetUsd ?? 100)) *
+                100
+              ).toFixed(2),
+            )
+          : botQuery.data.totalPnlPct,
+        floatingPnlPct: wsSnap
+          ? Number(((wsSnap.floatingPnlUsd / (botQuery.data.budgetUsd ?? 100)) * 100).toFixed(2))
+          : botQuery.data.floatingPnlPct,
         allocatedEquityUsd: wsSnap
           ? Number(
               (
@@ -353,7 +365,7 @@ export function App() {
               <Card>
                 <CardContent className="p-3">
                   <div className="text-[11px] uppercase tracking-wider text-muted-foreground">
-                    Net PnL / PF · {lastUpdated}
+                    Net PnL (Net Spread) · {lastUpdated}
                   </div>
                   <div
                     className={`mt-1 font-mono text-base font-bold ${
@@ -361,7 +373,14 @@ export function App() {
                     }`}
                   >
                     {data.summary.netPnlPrice >= 0 ? "+" : ""}
-                    {data.summary.netPnlPrice.toFixed(2)} · PF{" "}
+                    {data.summary.netPnlPrice.toFixed(2)}{" "}
+                    {data.summary.netPnlPct !== undefined && (
+                      <span className="text-xs">
+                        ({data.summary.netPnlPct >= 0 ? "+" : ""}
+                        {data.summary.netPnlPct.toFixed(2)}%)
+                      </span>
+                    )}{" "}
+                    · PF{" "}
                     {data.summary.profitFactor !== null
                       ? data.summary.profitFactor.toFixed(2)
                       : "∞"}
