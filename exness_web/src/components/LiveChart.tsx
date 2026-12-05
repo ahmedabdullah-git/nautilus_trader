@@ -22,6 +22,18 @@ interface LiveChartProps {
   showStructure: boolean;
 }
 
+function normalizeAssetSymbol(symbol: string): string {
+  return symbol
+    .trim()
+    .toUpperCase()
+    .replace(/M$/, "")
+    .replace(/USDT?$/, "");
+}
+
+function isSameAssetSymbol(a: string, b: string): boolean {
+  return normalizeAssetSymbol(a) === normalizeAssetSymbol(b);
+}
+
 export function LiveChart({ data, liveCandle, openPosition, showStructure }: LiveChartProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -270,7 +282,7 @@ export function LiveChart({ data, liveCandle, openPosition, showStructure }: Liv
     }
   }, [liveCandle]);
 
-  // Draw live open MT5 position Entry / SL / TP directly on the chart
+  // Draw live open position Entry / SL / TP directly on the chart (matches across broker suffixes e.g. BTCUSDT vs BTCUSDm)
   useEffect(() => {
     const candleSeries = candleSeriesRef.current;
     if (!candleSeries) return;
@@ -278,9 +290,9 @@ export function LiveChart({ data, liveCandle, openPosition, showStructure }: Liv
       candleSeries.removePriceLine(line);
     }
     posLinesRef.current = [];
-    if (!openPosition || !data || openPosition.symbol !== data.symbol) return;
+    if (!openPosition || !data || !isSameAssetSymbol(openPosition.symbol, data.symbol)) return;
 
-    posLinesRef.current.push(
+    const lines: IPriceLine[] = [
       candleSeries.createPriceLine({
         price: openPosition.priceOpen,
         color: "#facc15",
@@ -289,23 +301,32 @@ export function LiveChart({ data, liveCandle, openPosition, showStructure }: Liv
         axisLabelVisible: true,
         title: `LIVE ${openPosition.side} (${openPosition.profitUsd >= 0 ? "+" : ""}$${openPosition.profitUsd.toFixed(2)})`,
       }),
-      candleSeries.createPriceLine({
-        price: openPosition.sl,
-        color: "#fb7185",
-        lineWidth: 2,
-        lineStyle: 0,
-        axisLabelVisible: true,
-        title: "LIVE SL",
-      }),
-      candleSeries.createPriceLine({
-        price: openPosition.tp,
-        color: "#34d399",
-        lineWidth: 2,
-        lineStyle: 0,
-        axisLabelVisible: true,
-        title: "LIVE TP",
-      }),
-    );
+    ];
+    if (openPosition.sl > 0) {
+      lines.push(
+        candleSeries.createPriceLine({
+          price: openPosition.sl,
+          color: "#fb7185",
+          lineWidth: 2,
+          lineStyle: 0,
+          axisLabelVisible: true,
+          title: "LIVE SL",
+        }),
+      );
+    }
+    if (openPosition.tp > 0) {
+      lines.push(
+        candleSeries.createPriceLine({
+          price: openPosition.tp,
+          color: "#34d399",
+          lineWidth: 2,
+          lineStyle: 0,
+          axisLabelVisible: true,
+          title: "LIVE TP",
+        }),
+      );
+    }
+    posLinesRef.current = lines;
   }, [openPosition, data]);
 
   return <div ref={containerRef} className="chart-container" />;
