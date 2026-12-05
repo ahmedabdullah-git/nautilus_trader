@@ -187,6 +187,8 @@ export interface LiveBotStatus {
   wins?: number;
   losses?: number;
   winRatePct?: number;
+  bid?: number | null;
+  ask?: number | null;
   updatedAt?: string;
   openPositions?: LiveBotPosition[];
   closedDeals?: LiveBotDeal[];
