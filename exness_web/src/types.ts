@@ -39,17 +39,24 @@ export interface SignalRecord {
   tp2: number;
   tp3: number;
   rsi: number;
-  outcome: "TP" | "SL" | "REVERSE" | "OPEN";
+  outcome: "TP" | "SL" | "BE" | "REVERSE" | "OPEN";
   exitTime: string;
   exitPrice: number;
   pnl: number;
 }
+
+export type StrategyMode = "trend" | "mean_reversion" | "hurst_auto";
 
 export interface RegimeInfo {
   trend: "BULL" | "BEAR";
   volatility: "HIGH" | "NORMAL" | "LOW";
   atrRatio: number;
   rsi: number;
+  adx: number;
+  hurst: number;
+  marketMode: "TRENDING" | "RANGING" | "NOISE";
+  strategy: StrategyMode;
+  useFilters: boolean;
   confidence: number;
   signalStrength: SignalStrength;
   mtf: Record<string, "BULL" | "BEAR" | "FLAT">;
@@ -125,6 +132,8 @@ export interface GoldOverviewPayload {
 }
 
 export interface StrategyFormValues {
+  strategy: StrategyMode;
+  useFilters: boolean;
   fastEma: number;
   slowEma: number;
   supertrendMult: number;

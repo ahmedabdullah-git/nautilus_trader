@@ -4,13 +4,15 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import type { StrategyFormValues } from "@/types";
+import type { StrategyFormValues, StrategyMode } from "@/types";
 
 export const DEFAULT_STRATEGY_PARAMS: StrategyFormValues = {
+  strategy: "trend",
+  useFilters: true,
   fastEma: 9,
   slowEma: 21,
   supertrendMult: 2.0,
-  bars: 300,
+  bars: 500,
 };
 
 interface StrategyFormProps {
@@ -31,6 +33,8 @@ export function StrategyForm({ values, onApply }: StrategyFormProps) {
     },
     onSubmit: ({ value }) => {
       onApply({
+        strategy: value.strategy,
+        useFilters: value.useFilters,
         fastEma: Math.max(2, Math.min(100, Math.round(value.fastEma))),
         slowEma: Math.max(5, Math.min(200, Math.round(value.slowEma))),
         supertrendMult: Math.max(0.5, Math.min(6.0, Number(value.supertrendMult))),
@@ -55,6 +59,41 @@ export function StrategyForm({ values, onApply }: StrategyFormProps) {
             <span>Strategy</span>
           </div>
 
+          <form.Field name="strategy">
+            {(field) => (
+              <div className="flex flex-col gap-1 w-40">
+                <Label htmlFor="strategy">Engine</Label>
+                <select
+                  id="strategy"
+                  value={field.state.value}
+                  onChange={(e) => field.handleChange(e.target.value as StrategyMode)}
+                  className="flex h-8 w-full rounded-md border border-input bg-background px-2 py-1 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  <option value="hurst_auto">Hurst Auto (Regime)</option>
+                  <option value="mean_reversion">Mean Reversion (Z+RSI)</option>
+                  <option value="trend">Trend (VixAlgo)</option>
+                </select>
+              </div>
+            )}
+          </form.Field>
+
+          <form.Field name="useFilters">
+            {(field) => (
+              <div className="flex flex-col gap-1">
+                <Label htmlFor="useFilters">Scalp Filters</Label>
+                <Button
+                  id="useFilters"
+                  type="button"
+                  size="default"
+                  variant={field.state.value ? "success" : "outline"}
+                  onClick={() => field.handleChange(!field.state.value)}
+                >
+                  {field.state.value ? "EMA200+ADX+BE: ON" : "Filters: OFF"}
+                </Button>
+              </div>
+            )}
+          </form.Field>
+
           <form.Field
             name="fastEma"
             validators={{
@@ -62,7 +101,7 @@ export function StrategyForm({ values, onApply }: StrategyFormProps) {
             }}
           >
             {(field) => (
-              <div className="flex flex-col gap-1 w-22">
+              <div className="flex flex-col gap-1 w-20">
                 <Label htmlFor="fastEma">Fast EMA</Label>
                 <Input
                   id="fastEma"
@@ -84,7 +123,7 @@ export function StrategyForm({ values, onApply }: StrategyFormProps) {
             }}
           >
             {(field) => (
-              <div className="flex flex-col gap-1 w-22">
+              <div className="flex flex-col gap-1 w-20">
                 <Label htmlFor="slowEma">Slow EMA</Label>
                 <Input
                   id="slowEma"
@@ -107,8 +146,8 @@ export function StrategyForm({ values, onApply }: StrategyFormProps) {
             }}
           >
             {(field) => (
-              <div className="flex flex-col gap-1 w-28">
-                <Label htmlFor="supertrendMult">Supertrend ATR×</Label>
+              <div className="flex flex-col gap-1 w-24">
+                <Label htmlFor="supertrendMult">ATR Mult</Label>
                 <Input
                   id="supertrendMult"
                   type="number"
@@ -130,7 +169,7 @@ export function StrategyForm({ values, onApply }: StrategyFormProps) {
             }}
           >
             {(field) => (
-              <div className="flex flex-col gap-1 w-24">
+              <div className="flex flex-col gap-1 w-22">
                 <Label htmlFor="bars">Bars</Label>
                 <Input
                   id="bars"

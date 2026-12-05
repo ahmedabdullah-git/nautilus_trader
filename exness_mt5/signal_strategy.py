@@ -26,21 +26,30 @@ MT5_TIMEFRAMES: dict[str, str] = {
 
 @dataclass(frozen=True)
 class SignalParams:
-    """Parameters for the EMA + Supertrend (ATR) + RSI signal engine."""
+    """Parameters for the Trend, Mean Reversion, and Hurst Auto signal engines."""
 
+    strategy: str = "trend"  # "trend" | "mean_reversion" | "hurst_auto"
+    use_filters: bool = False  # EMA200 trend gate + ADX chop filter + breakeven
     fast_ema: int = 9
     slow_ema: int = 21
+    htf_ema: int = 200
     atr_period: int = 14
+    adx_period: int = 14
+    adx_min: float = 20.0
     supertrend_mult: float = 2.0
     rsi_period: int = 14
     rsi_buy_max: float = 70.0
     rsi_sell_min: float = 30.0
+    mr_window: int = 20
+    mr_z_threshold: float = 1.8
+    hurst_window: int = 60
     sl_atr_mult: float = 1.5
     tp_atr_mult: float = 3.0
     tp1_atr_mult: float = 1.5
     tp2_atr_mult: float = 2.5
     tp3_atr_mult: float = 4.0
     swing_lookback: int = 5
+    spread_cost: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -103,6 +112,7 @@ def compute_indicators(df: pd.DataFrame, params: SignalParams) -> pd.DataFrame:
 
     out["ema_fast"] = close.ewm(span=params.fast_ema, adjust=False).mean()
     out["ema_slow"] = close.ewm(span=params.slow_ema, adjust=False).mean()
+    out["ema_200"] = close.ewm(span=params.htf_ema, adjust=False).mean()
 
     prev_close = close.shift(1)
     tr = pd.concat(
@@ -114,6 +124,39 @@ def compute_indicators(df: pd.DataFrame, params: SignalParams) -> pd.DataFrame:
         axis=1,
     ).max(axis=1)
     out["atr"] = tr.ewm(alpha=1.0 / params.atr_period, adjust=False).mean()
+
+    # ADX(14) chop/trend-strength filter
+    up_move = high.diff()
+    down_move = -low.diff()
+    plus_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0.0)
+    minus_dm = np.where((down_move > up_move) & (down_move > 0), down_move, 0.0)
+    tr_smooth = tr.ewm(alpha=1.0 / params.adx_period, adjust=False).mean().replace(0.0, np.nan)
+    plus_di = 100.0 * pd.Series(plus_dm, index=out.index).ewm(alpha=1.0 / params.adx_period, adjust=False).mean() / tr_smooth
+    minus_di = 100.0 * pd.Series(minus_dm, index=out.index).ewm(alpha=1.0 / params.adx_period, adjust=False).mean() / tr_smooth
+    dx = (100.0 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0.0, np.nan)).fillna(0.0)
+    out["adx"] = dx.ewm(alpha=1.0 / params.adx_period, adjust=False).mean().fillna(0.0)
+
+    # Mean-reversion Z-score (ported from fx_mean_reversion_ax tutorial)
+    mr_mean = close.rolling(params.mr_window, min_periods=params.mr_window).mean()
+    mr_std = close.rolling(params.mr_window, min_periods=params.mr_window).std().replace(0.0, np.nan)
+    out["zscore"] = ((close - mr_mean) / mr_std).fillna(0.0)
+
+    # Fast vectorized rolling Hurst exponent (ported from hurst_vpin_kraken tutorial)
+    log_p = np.log(close.clip(lower=1e-9))
+    lags = (2, 4, 8, 16)
+    log_lags = np.log(np.array(lags, dtype=float))
+    log_lags_centered = log_lags - log_lags.mean()
+    denom = float(np.sum(log_lags_centered**2))
+    hw = max(24, params.hurst_window)
+    lag_stds = np.vstack(
+        [
+            log_p.diff(lag).rolling(hw, min_periods=20).std().fillna(1e-9).clip(lower=1e-9).to_numpy()
+            for lag in lags
+        ]
+    )
+    log_stds = np.log(lag_stds)
+    hurst_arr = np.sum(log_lags_centered[:, None] * (log_stds - log_stds.mean(axis=0, keepdims=True)), axis=0) / denom
+    out["hurst"] = np.clip(hurst_arr, 0.05, 0.95)
 
     delta = close.diff()
     gain = delta.clip(lower=0.0)
@@ -216,22 +259,61 @@ def compute_indicators(df: pd.DataFrame, params: SignalParams) -> pd.DataFrame:
         confidence[i] = min(score, 100)
     out["confidence"] = confidence
 
-    # Signal triggers on closed-bar confluence:
-    # BUY: Supertrend bullish + fast EMA > slow EMA + RSI <= buy_max (on flip or EMA cross)
-    # SELL: Supertrend bearish + fast EMA < slow EMA + RSI >= sell_min (on flip or EMA cross)
+    # 1) Trend-following triggers (VixAlgo Supertrend + EMA + RSI + optional EMA200/ADX scalp filters)
     bull_cond = (out["st_trend"] == 1) & (out["ema_fast"] > out["ema_slow"])
     bear_cond = (out["st_trend"] == -1) & (out["ema_fast"] < out["ema_slow"])
 
-    bull_trigger = bull_cond & (~bull_cond.shift(1, fill_value=False)) & (out["rsi"] <= params.rsi_buy_max)
-    bear_trigger = bear_cond & (~bear_cond.shift(1, fill_value=False)) & (out["rsi"] >= params.rsi_sell_min)
+    trend_bull_trig = bull_cond & (~bull_cond.shift(1, fill_value=False)) & (out["rsi"] <= params.rsi_buy_max)
+    trend_bear_trig = bear_cond & (~bear_cond.shift(1, fill_value=False)) & (out["rsi"] >= params.rsi_sell_min)
 
-    warmup = max(params.slow_ema, params.atr_period, params.rsi_period)
+    if params.use_filters:
+        htf_bull = close >= out["ema_200"]
+        htf_bear = close <= out["ema_200"]
+        adx_ok = out["adx"] >= params.adx_min
+        trend_bull_trig = trend_bull_trig & htf_bull & adx_ok
+        trend_bear_trig = trend_bear_trig & htf_bear & adx_ok
+
+    # 2) Mean-reversion triggers (Bollinger Z-score + RSI oversold/overbought + reversal candle)
+    open_s = out["open"].astype(float)
+    mr_bull_trig = (
+        (out["zscore"].shift(1) <= -params.mr_z_threshold)
+        & (close > open_s)
+        & (out["rsi"] <= 40.0)
+    )
+    mr_bear_trig = (
+        (out["zscore"].shift(1) >= params.mr_z_threshold)
+        & (close < open_s)
+        & (out["rsi"] >= 60.0)
+    )
+
+    strat = params.strategy.lower()
+    warmup = max(params.slow_ema, params.atr_period, params.rsi_period, params.mr_window)
     signal = np.full(n, "HOLD", dtype=object)
+    hurst_vals = out["hurst"].to_numpy()
+
     for i in range(warmup, n):
-        if bool(bull_trigger.iloc[i]):
-            signal[i] = "BUY"
-        elif bool(bear_trigger.iloc[i]):
-            signal[i] = "SELL"
+        if strat == "mean_reversion":
+            if bool(mr_bull_trig.iloc[i]):
+                signal[i] = "BUY"
+            elif bool(mr_bear_trig.iloc[i]):
+                signal[i] = "SELL"
+        elif strat == "hurst_auto":
+            h_val = float(hurst_vals[i])
+            if h_val > 0.55:
+                if bool(trend_bull_trig.iloc[i]):
+                    signal[i] = "BUY"
+                elif bool(trend_bear_trig.iloc[i]):
+                    signal[i] = "SELL"
+            elif h_val < 0.45:
+                if bool(mr_bull_trig.iloc[i]):
+                    signal[i] = "BUY"
+                elif bool(mr_bear_trig.iloc[i]):
+                    signal[i] = "SELL"
+        else:
+            if bool(trend_bull_trig.iloc[i]):
+                signal[i] = "BUY"
+            elif bool(trend_bear_trig.iloc[i]):
+                signal[i] = "SELL"
 
     out["signal"] = signal
     return out
@@ -249,6 +331,10 @@ def backtrack_signals(
 
     trades: list[BacktestTrade] = []
     open_sig: TradeSignal | None = None
+    active_sl: float = 0.0
+    is_mr = cfg.strategy.lower() == "mean_reversion"
+    # Mean reversion targets quicker reversion (1.5R TP vs 1.5R SL); trend uses 1:2 RR with breakeven
+    effective_tp_mult = cfg.tp1_atr_mult if is_mr else cfg.tp_atr_mult
 
     for i in range(len(enriched)):
         row = enriched.iloc[i]
@@ -263,39 +349,52 @@ def backtrack_signals(
         # Check exit on currently open trade first
         if open_sig is not None:
             if open_sig.side == "BUY":
-                if lo <= open_sig.sl:
-                    trades.append(BacktestTrade(open_sig, ts, open_sig.sl, "SL", open_sig.sl - open_sig.entry))
+                if lo <= active_sl:
+                    pnl = (active_sl - open_sig.entry) - cfg.spread_cost
+                    outcome = "BE" if abs(pnl) < 1e-6 else ("TP" if pnl > 0 else "SL")
+                    trades.append(BacktestTrade(open_sig, ts, active_sl, outcome, pnl))
                     open_sig = None
                 elif hi >= open_sig.tp:
-                    trades.append(BacktestTrade(open_sig, ts, open_sig.tp, "TP", open_sig.tp - open_sig.entry))
+                    pnl = (open_sig.tp - open_sig.entry) - cfg.spread_cost
+                    trades.append(BacktestTrade(open_sig, ts, open_sig.tp, "TP", pnl))
                     open_sig = None
                 elif sig_str == "SELL":
-                    trades.append(BacktestTrade(open_sig, ts, cl, "REVERSE", cl - open_sig.entry))
+                    pnl = (cl - open_sig.entry) - cfg.spread_cost
+                    trades.append(BacktestTrade(open_sig, ts, cl, "REVERSE", pnl))
                     open_sig = None
+                elif cfg.use_filters and hi >= open_sig.tp1 and active_sl < open_sig.entry:
+                    # Move stop to breakeven (+small buffer) once TP1 is reached
+                    active_sl = open_sig.entry + cfg.spread_cost
             else:
-                if hi >= open_sig.sl:
-                    trades.append(BacktestTrade(open_sig, ts, open_sig.sl, "SL", open_sig.entry - open_sig.sl))
+                if hi >= active_sl:
+                    pnl = (open_sig.entry - active_sl) - cfg.spread_cost
+                    outcome = "BE" if abs(pnl) < 1e-6 else ("TP" if pnl > 0 else "SL")
+                    trades.append(BacktestTrade(open_sig, ts, active_sl, outcome, pnl))
                     open_sig = None
                 elif lo <= open_sig.tp:
-                    trades.append(BacktestTrade(open_sig, ts, open_sig.tp, "TP", open_sig.entry - open_sig.tp))
+                    pnl = (open_sig.entry - open_sig.tp) - cfg.spread_cost
+                    trades.append(BacktestTrade(open_sig, ts, open_sig.tp, "TP", pnl))
                     open_sig = None
                 elif sig_str == "BUY":
-                    trades.append(BacktestTrade(open_sig, ts, cl, "REVERSE", open_sig.entry - cl))
+                    pnl = (open_sig.entry - cl) - cfg.spread_cost
+                    trades.append(BacktestTrade(open_sig, ts, cl, "REVERSE", pnl))
                     open_sig = None
+                elif cfg.use_filters and lo <= open_sig.tp1 and active_sl > open_sig.entry:
+                    active_sl = open_sig.entry - cfg.spread_cost
 
         # Open a new trade if flat and signal triggered
         if open_sig is None and sig_str in ("BUY", "SELL") and atr > 0:
             conf = int(row["confidence"])
             if sig_str == "BUY":
                 sl = cl - cfg.sl_atr_mult * atr
-                tp = cl + cfg.tp_atr_mult * atr
+                tp = cl + effective_tp_mult * atr
                 tp1 = cl + cfg.tp1_atr_mult * atr
                 tp2 = cl + cfg.tp2_atr_mult * atr
                 tp3 = cl + cfg.tp3_atr_mult * atr
                 strength = "STRONG BUY" if conf >= 80 else "BUY"
             else:
                 sl = cl + cfg.sl_atr_mult * atr
-                tp = cl - cfg.tp_atr_mult * atr
+                tp = cl - effective_tp_mult * atr
                 tp1 = cl - cfg.tp1_atr_mult * atr
                 tp2 = cl - cfg.tp2_atr_mult * atr
                 tp3 = cl - cfg.tp3_atr_mult * atr
@@ -314,6 +413,7 @@ def backtrack_signals(
                 confidence=conf,
                 strength=strength,
             )
+            active_sl = sl
 
     # Mark any still-open trade at the final bar
     last = enriched.iloc[-1]

@@ -13,6 +13,8 @@ export async function fetchGoldChart(
     fast_ema: String(params.fastEma),
     slow_ema: String(params.slowEma),
     supertrend_mult: String(params.supertrendMult),
+    strategy: params.strategy,
+    use_filters: String(params.useFilters),
   });
   const res = await fetch(`/api/chart?${query.toString()}`);
   if (!res.ok) {
@@ -29,6 +31,8 @@ export async function fetchGoldOverview(params: StrategyFormValues): Promise<Gol
     fast_ema: String(params.fastEma),
     slow_ema: String(params.slowEma),
     supertrend_mult: String(params.supertrendMult),
+    strategy: params.strategy,
+    use_filters: String(params.useFilters),
   });
   const res = await fetch(`/api/gold/overview?${query.toString()}`);
   if (!res.ok) {
