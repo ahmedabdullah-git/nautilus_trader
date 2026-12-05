@@ -11,12 +11,14 @@ import pytest
 
 from exness_mt5.config import ExnessMT5Config
 from exness_mt5.live_trader import (
+    DEFAULT_BTC_SLOTS,
     DEFAULT_GOLD_DAYTRADE_SLOTS,
     GOLD_BOT_MAGIC_NUMBER,
     DemoLiveTrader,
     LiveBotConfig,
     StrategySlot,
 )
+from exness_mt5.market_guards import MarketGuardConfig, MarketGuards, classify_macro_event
 
 
 class FakeBotMT5:
@@ -33,10 +35,17 @@ class FakeBotMT5:
     POSITION_TYPE_BUY = 0
     DEAL_ENTRY_OUT = 1
 
-    def __init__(self, trade_mode: int = 0, deal_profit: float = 0.0, open_positions: tuple = ()) -> None:
+    def __init__(
+        self,
+        trade_mode: int = 0,
+        deal_profit: float = 0.0,
+        open_positions: tuple = (),
+        spread: float = 6.4,
+    ) -> None:
         self.trade_mode = trade_mode
         self.deal_profit = deal_profit
         self.open_positions = list(open_positions)
+        self.spread = spread
         self.sent_requests: list[dict] = []
 
     def initialize(self, **kwargs) -> bool:
@@ -64,7 +73,7 @@ class FakeBotMT5:
         return SimpleNamespace(digits=2, volume_min=0.01)
 
     def symbol_info_tick(self, symbol: str):
-        return SimpleNamespace(bid=43000.0, ask=43006.4, time=1796307000)
+        return SimpleNamespace(bid=43000.0, ask=43000.0 + self.spread, time=1796307000)
 
     def positions_get(self, **kwargs):
         return tuple(self.open_positions)
@@ -135,6 +144,7 @@ def test_max_drawdown_halts_bot(tmp_path: Path) -> None:
             budget_usd=100.0,
             max_drawdown_usd=25.0,
             slots=(StrategySlot("M1", "ichimoku_tenkan"),),
+            guards=MarketGuardConfig(fetch_live_calendar=False),
         ),
         mt5_module=mt5,
         state_path=tmp_path / "state.json",
@@ -167,6 +177,7 @@ def test_gold_daytrade_session_and_eod_flatten(tmp_path: Path) -> None:
         magic_number=GOLD_BOT_MAGIC_NUMBER,
         day_trade=True,
         slots=DEFAULT_GOLD_DAYTRADE_SLOTS,
+        guards=MarketGuardConfig(fetch_live_calendar=False),
     )
     trader = DemoLiveTrader(
         ExnessMT5Config(),
@@ -188,3 +199,79 @@ def test_gold_daytrade_session_and_eod_flatten(tmp_path: Path) -> None:
     assert len(mt5.sent_requests) == 1
     assert mt5.sent_requests[0]["position"] == 5555
     assert mt5.sent_requests[0]["type"] == FakeBotMT5.ORDER_TYPE_SELL
+
+
+def test_market_guards_news_blackout_and_circuit_breaker() -> None:
+    cfg = MarketGuardConfig(
+        fetch_live_calendar=False,
+        max_spread_price=20.0,
+        shock_atr_mult=3.0,
+        cooldown_minutes=15,
+    )
+    cpi_ev = classify_macro_event("CPI m/m", datetime(2026, 12, 10, 13, 30, tzinfo=timezone.utc), cfg)
+    fomc_ev = classify_macro_event(
+        "FOMC Statement", datetime(2026, 12, 16, 19, 0, tzinfo=timezone.utc), cfg
+    )
+    powell_ev = classify_macro_event(
+        "Fed Chair Powell Speaks", datetime(2026, 12, 11, 15, 0, tzinfo=timezone.utc), cfg
+    )
+    guards = MarketGuards("BTCUSDm", cfg, initial_events=[cpi_ev, fomc_ev, powell_ev])
+
+    # Clear 20 min before CPI
+    st_clear = guards.evaluate(datetime(2026, 12, 10, 13, 10, tzinfo=timezone.utc), spread_price=6.4, bar_range_atr_ratio=1.2)
+    assert st_clear["blocked"] is False
+    assert st_clear["nextEvent"]["title"] == "CPI m/m"
+
+    # Blocked inside -10m / +30m CPI window
+    st_cpi = guards.evaluate(datetime(2026, 12, 10, 13, 25, tzinfo=timezone.utc), spread_price=6.4, bar_range_atr_ratio=1.2)
+    assert st_cpi["blocked"] is True
+    assert "CPI" in str(st_cpi["reason"])
+
+    # Full-day skip on FOMC date
+    st_fomc = guards.evaluate(datetime(2026, 12, 16, 9, 0, tzinfo=timezone.utc), spread_price=6.4, bar_range_atr_ratio=1.0)
+    assert st_fomc["blocked"] is True
+    assert "full-day" in str(st_fomc["reason"]).lower()
+
+    # 2h speaker pause for Powell
+    st_powell = guards.evaluate(datetime(2026, 12, 11, 16, 45, tzinfo=timezone.utc), spread_price=6.4, bar_range_atr_ratio=1.0)
+    assert st_powell["blocked"] is True
+    assert "Powell" in str(st_powell["reason"])
+
+    # Spread spike latches 15m cooldown even after spread returns to normal
+    st_spike = guards.evaluate(datetime(2026, 12, 12, 10, 0, tzinfo=timezone.utc), spread_price=28.0, bar_range_atr_ratio=1.0)
+    assert st_spike["blocked"] is True
+    assert "Spread spike" in str(st_spike["reason"])
+
+    st_latch = guards.evaluate(datetime(2026, 12, 12, 10, 10, tzinfo=timezone.utc), spread_price=6.4, bar_range_atr_ratio=1.0)
+    assert st_latch["blocked"] is True
+
+    # Cooldown auto-expires after 15m
+    st_after = guards.evaluate(datetime(2026, 12, 12, 10, 16, tzinfo=timezone.utc), spread_price=6.4, bar_range_atr_ratio=1.0)
+    assert st_after["blocked"] is False
+
+    # ATR shock bar (> 3.0x ATR) latches cooldown
+    st_shock = guards.evaluate(datetime(2026, 12, 12, 11, 0, tzinfo=timezone.utc), spread_price=6.4, bar_range_atr_ratio=3.6)
+    assert st_shock["blocked"] is True
+    assert "Volatility shock" in str(st_shock["reason"])
+
+
+def test_bot_includes_alligator_m5_slot_and_blocks_entries_on_spread_spike(tmp_path: Path) -> None:
+    assert any(s.timeframe == "M5" and s.strategy == "alligator_aroon_adx" for s in DEFAULT_BTC_SLOTS)
+
+    mt5 = FakeBotMT5(trade_mode=0, spread=35.0)  # > $20 BTC max spread
+    cfg = LiveBotConfig(
+        symbol="BTCUSDm",
+        guards=MarketGuardConfig(fetch_live_calendar=False, max_spread_price=20.0),
+    )
+    trader = DemoLiveTrader(
+        ExnessMT5Config(),
+        cfg,
+        mt5_module=mt5,
+        state_path=tmp_path / "btc.json",
+        events_path=tmp_path / "btc.jsonl",
+    )
+    trader.connect()
+    state = trader.step(now_utc=datetime(2026, 12, 8, 10, 0, tzinfo=timezone.utc))
+    assert state["guardStatus"]["blocked"] is True
+    assert "Spread spike" in str(state["guardStatus"]["reason"])
+    assert len(mt5.sent_requests) == 0

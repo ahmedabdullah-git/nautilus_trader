@@ -32,6 +32,8 @@ _STRATEGY_LABELS: dict[str, str] = {
     "vidya_macd": "VIDYA + MACD",
     "donchian": "Donchian + VHF",
     "donchian_vhf": "Donchian + VHF",
+    "alligato": "Alligator + Aroon + ADX",
+    "alligator_aroon_adx": "Alligator + Aroon + ADX",
     "vwap_pul": "VWAP Pullback",
     "vwap_pullback": "VWAP Pullback",
     "ichimoku": "Ichimoku Tenkan",

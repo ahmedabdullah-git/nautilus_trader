@@ -1,4 +1,12 @@
-import { Bot, ChevronDown, ChevronUp, History, ShieldAlert, Target } from "lucide-react";
+import {
+  Bot,
+  ChevronDown,
+  ChevronUp,
+  History,
+  ShieldAlert,
+  ShieldCheck,
+  Target,
+} from "lucide-react";
 import { useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -17,6 +25,7 @@ const SLOT_SHORT_LABELS: Record<string, string> = {
   cci_hook: "CCI",
   stoch_pullback: "Stoch",
   vwap_pullback: "VWAP",
+  alligator_aroon_adx: "Alligator",
   vidya_macd: "VIDYA+MACD",
   donchian_vhf: "Donchian+VHF",
   kama_hma: "KAMA+HMA",
@@ -25,7 +34,7 @@ const SLOT_SHORT_LABELS: Record<string, string> = {
 
 function formatSlotsBadge(slots?: LiveBotSlot[]): string {
   if (!slots || slots.length === 0) {
-    return "M15 CCI · M15 VWAP · M5 Stoch · M1 Stoch (2×SL / 4×TP)";
+    return "M15 CCI · M15 VWAP · M5 Alligator · M5 Stoch · M1 Stoch (2×SL / 4×TP)";
   }
   const list = slots
     .map((s) => `${s.timeframe} ${SLOT_SHORT_LABELS[s.strategy] ?? s.strategy}`)
@@ -107,6 +116,24 @@ export function LiveBotCard({ bot }: LiveBotCardProps) {
         </CardTitle>
         <div className="flex flex-wrap items-center gap-2">
           <Badge variant="secondary">{formatSlotsBadge(bot.slots)}</Badge>
+          {bot.guardStatus?.enabled && (
+            <Badge
+              variant={bot.guardStatus.blocked ? "bear" : "outline"}
+              className="flex items-center gap-1"
+              title={
+                bot.guardStatus.blocked
+                  ? (bot.guardStatus.reason ?? "Guard active")
+                  : `News + Vol guards armed (max spread $${bot.guardStatus.maxSpreadPrice}, max ${bot.guardStatus.maxAtrRatio}x ATR)`
+              }
+            >
+              {bot.guardStatus.blocked ? (
+                <ShieldAlert className="h-3 w-3" />
+              ) : (
+                <ShieldCheck className="h-3 w-3 text-emerald-400" />
+              )}
+              {bot.guardStatus.blocked ? "GUARD PAUSE" : "Guards: ARMED"}
+            </Badge>
+          )}
           <Button
             type="button"
             size="sm"
@@ -129,6 +156,35 @@ export function LiveBotCard({ bot }: LiveBotCardProps) {
           <div className="flex items-center gap-2 rounded-md border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-300">
             <ShieldAlert className="h-4 w-4" />
             <span>{bot.haltedReason}</span>
+          </div>
+        )}
+
+        {bot.guardStatus?.blocked && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-xs text-amber-200">
+            <div className="flex items-center gap-2">
+              <ShieldAlert className="h-4 w-4 text-amber-400" />
+              <span>
+                <strong>New Entries Paused:</strong> {bot.guardStatus.reason}
+              </span>
+            </div>
+            {bot.guardStatus.blockedUntilUtc && (
+              <span className="font-mono text-[11px] text-amber-300">
+                Until {bot.guardStatus.blockedUntilUtc.slice(11, 16)} UTC
+              </span>
+            )}
+          </div>
+        )}
+
+        {bot.guardStatus?.enabled && !bot.guardStatus.blocked && bot.guardStatus.nextEvent && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/50 bg-background/40 px-2.5 py-1 text-[11px] text-muted-foreground">
+            <span className="flex items-center gap-1.5">
+              <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
+              Next USD High-Impact Event:{" "}
+              <strong className="text-foreground">{bot.guardStatus.nextEvent.title}</strong>
+            </span>
+            <span className="font-mono">
+              {bot.guardStatus.nextEvent.utc.slice(0, 16).replace("T", " ")} UTC
+            </span>
           </div>
         )}
 

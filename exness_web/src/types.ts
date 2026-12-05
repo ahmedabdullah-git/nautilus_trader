@@ -53,6 +53,7 @@ export type StrategyMode =
   | "cci_hook"
   | "vidya_macd"
   | "donchian_vhf"
+  | "alligator_aroon_adx"
   | "trend"
   | "mean_reversion"
   | "hurst_auto";
@@ -207,6 +208,27 @@ export interface LiveBotSlot {
   bars?: number;
 }
 
+export interface LiveBotGuardEvent {
+  title: string;
+  utc: string;
+  category: string;
+  fullDay: boolean;
+  minutesAway: number;
+}
+
+export interface LiveBotGuardStatus {
+  enabled: boolean;
+  blocked: boolean;
+  reason: string | null;
+  blockedUntilUtc: string | null;
+  spreadPrice: number | null;
+  maxSpreadPrice: number;
+  barAtrRatio: number | null;
+  maxAtrRatio: number;
+  eventsLoaded: number;
+  nextEvent: LiveBotGuardEvent | null;
+}
+
 export interface LiveBotStatus {
   status: "RUNNING" | "HALTED" | "STOPPED";
   haltedReason?: string | null;
@@ -216,6 +238,7 @@ export interface LiveBotStatus {
   lotSize?: number;
   leverage?: number | null;
   riskReward?: string;
+  guardStatus?: LiveBotGuardStatus;
   slots?: LiveBotSlot[];
   allocatedEquityUsd?: number;
   realizedPnlUsd?: number;

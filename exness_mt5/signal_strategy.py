@@ -211,6 +211,23 @@ def compute_indicators(df: pd.DataFrame, params: SignalParams) -> pd.DataFrame:
     )
     out["cci"] = ((typical - tp_sma) / (0.015 * mad.replace(0.0, np.nan))).fillna(0.0)
 
+    # Williams Alligator (causal SMMA 13/8/5 shifted 8/5/3) + Aroon Oscillator(14)
+    hl2_allig = (high + low) / 2.0
+    out["allig_jaw"] = hl2_allig.ewm(alpha=1.0 / 13.0, adjust=False).mean().shift(8)
+    out["allig_teeth"] = hl2_allig.ewm(alpha=1.0 / 8.0, adjust=False).mean().shift(5)
+    out["allig_lips"] = hl2_allig.ewm(alpha=1.0 / 5.0, adjust=False).mean().shift(3)
+    aroon_p = 14
+    h_vals = high.to_numpy(dtype=float)
+    l_vals = low.to_numpy(dtype=float)
+    aroon_osc = np.zeros(len(out), dtype=float)
+    for idx in range(aroon_p, len(out)):
+        win_h = h_vals[idx - aroon_p : idx + 1]
+        win_l = l_vals[idx - aroon_p : idx + 1]
+        bsh = int(np.argmax(win_h[::-1]))
+        bsl = int(np.argmin(win_l[::-1]))
+        aroon_osc[idx] = 100.0 * (aroon_p - bsh) / aroon_p - 100.0 * (aroon_p - bsl) / aroon_p
+    out["aroon_osc"] = aroon_osc
+
     prev_close = close.shift(1)
     tr = pd.concat(
         [
@@ -521,6 +538,29 @@ def compute_indicators(df: pd.DataFrame, params: SignalParams) -> pd.DataFrame:
         & candle_ok
     )
 
+    # 10) Williams Alligator + Aroon Oscillator + ADX (BTC M5 shallow trend-pullback specialist)
+    allig_adx_min = 25.0 if params.use_filters else 20.0
+    allig_bull_trig = (
+        (out["allig_lips"] > out["allig_teeth"])
+        & (out["allig_teeth"] > out["allig_jaw"])
+        & (out["allig_lips"] > out["allig_lips"].shift(1))
+        & (low <= out["allig_lips"])
+        & (low > out["allig_jaw"])
+        & (close > out["allig_teeth"])
+        & (out["aroon_osc"] >= 30.0)
+        & (out["adx"] >= allig_adx_min)
+    )
+    allig_bear_trig = (
+        (out["allig_lips"] < out["allig_teeth"])
+        & (out["allig_teeth"] < out["allig_jaw"])
+        & (out["allig_lips"] < out["allig_lips"].shift(1))
+        & (high >= out["allig_lips"])
+        & (high < out["allig_jaw"])
+        & (close < out["allig_teeth"])
+        & (out["aroon_osc"] <= -30.0)
+        & (out["adx"] >= allig_adx_min)
+    )
+
     strat = params.strategy.lower()
     warmup = max(params.slow_ema, params.atr_period, params.rsi_period, params.mr_window, 78)
     signal = np.full(n, "HOLD", dtype=object)
@@ -560,6 +600,11 @@ def compute_indicators(df: pd.DataFrame, params: SignalParams) -> pd.DataFrame:
             if bool(dc_bull_trig.iloc[i]):
                 signal[i] = "BUY"
             elif bool(dc_bear_trig.iloc[i]):
+                signal[i] = "SELL"
+        elif strat == "alligator_aroon_adx":
+            if bool(allig_bull_trig.iloc[i]):
+                signal[i] = "BUY"
+            elif bool(allig_bear_trig.iloc[i]):
                 signal[i] = "SELL"
         elif strat == "kama_hma":
             if bool(kama_bull_trig.iloc[i]):
@@ -626,6 +671,7 @@ def backtrack_signals(
         "cci_hook",
         "vidya_macd",
         "donchian_vhf",
+        "alligator_aroon_adx",
     )
     # Pullback engines use strict 1:2 RR (2.0x ATR SL / 4.0x ATR TP) + 3-bar cooldown
     effective_sl_mult = 2.0 if is_pullback else cfg.sl_atr_mult
