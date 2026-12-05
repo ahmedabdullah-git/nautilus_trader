@@ -61,6 +61,7 @@ export function App() {
   const pairMeta = SUPPORTED_PAIRS.find((p) => p.symbol === symbol) ?? SUPPORTED_PAIRS[0];
 
   useEffect(() => {
+    setWsSnap(null);
     if (!livePolling) {
       setWsConnected(false);
       return;
