@@ -14,7 +14,9 @@ from exness_mt5.config import ExnessMT5Config
 class FakeLiveMT5:
     TIMEFRAME_M5 = 5
     TIMEFRAME_M15 = 15
+    TIMEFRAME_M30 = 30
     TIMEFRAME_H1 = 16385
+    TIMEFRAME_H4 = 16388
 
     def initialize(self, **kwargs) -> bool:
         return True
@@ -81,9 +83,9 @@ def test_api_health_and_chart_endpoints() -> None:
     assert body["signals"][0]["tp1"] > 0
     assert body["tick"]["bid"] == 3720.10
 
-    scan = client.get("/api/scanner?symbols=XAUUSDm,EURUSDm&timeframe=M15&bars=120")
-    assert scan.status_code == 200
-    items = scan.json()["items"]
-    assert len(items) == 2
+    overview = client.get("/api/gold/overview?timeframes=M5,M15,H1&bars=120")
+    assert overview.status_code == 200
+    items = overview.json()["items"]
+    assert len(items) == 3
     assert items[0]["symbol"] == "XAUUSDm"
-    assert "M15" in items[0]["mtf"]
+    assert items[0]["timeframe"] == "M5"

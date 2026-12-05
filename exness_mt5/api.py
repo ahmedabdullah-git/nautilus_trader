@@ -287,36 +287,37 @@ class _MT5LiveBridge:
             },
         }
 
-    def scan_symbols(
+    def gold_overview(
         self,
-        symbols: list[str],
-        timeframe: str,
+        symbol: str,
+        timeframes: list[str],
         bars: int,
         params: SignalParams,
     ) -> list[dict[str, Any]]:
-        tf_key = timeframe.upper()
-        if tf_key not in MT5_TIMEFRAMES:
-            raise ValueError(f"Unsupported timeframe: {timeframe}")
-
+        """Scan Gold across multiple timeframes in one MT5 batch."""
         results: list[dict[str, Any]] = []
         with self._lock:
             mt5 = self._ensure_connected_locked()
-            mt5_tf = getattr(mt5, MT5_TIMEFRAMES[tf_key])
+            mt5.symbol_select(symbol, True)
+            tick = mt5.symbol_info_tick(symbol)
 
-            for sym in symbols:
+            for tf_raw in timeframes:
+                tf_key = tf_raw.upper()
+                if tf_key not in MT5_TIMEFRAMES:
+                    continue
+                mt5_tf = getattr(mt5, MT5_TIMEFRAMES[tf_key], None)
+                if mt5_tf is None:
+                    continue
                 try:
-                    mt5.symbol_select(sym, True)
-                    rates = mt5.copy_rates_from_pos(sym, mt5_tf, 1, bars)
-                    tick = mt5.symbol_info_tick(sym)
+                    rates = mt5.copy_rates_from_pos(symbol, mt5_tf, 1, bars)
                     if rates is None or len(rates) < 30:
                         continue
-                    mtf = self._mtf_trends_locked(mt5, sym, params)
                 except Exception:
                     continue
 
                 df = _rates_to_df(rates)
                 enr = compute_indicators(df, params)
-                summary = backtrack_signals(df, symbol=sym, timeframe=tf_key, params=params)
+                summary = backtrack_signals(df, symbol=symbol, timeframe=tf_key, params=params)
                 last_row = enr.iloc[-1]
                 trend_bull = int(last_row["st_trend"]) == 1
                 conf = int(last_row["confidence"])
@@ -327,7 +328,7 @@ class _MT5LiveBridge:
 
                 results.append(
                     {
-                        "symbol": sym,
+                        "symbol": symbol,
                         "timeframe": tf_key,
                         "bid": float(tick.bid) if tick is not None else float(last_row["close"]),
                         "ask": float(tick.ask) if tick is not None else float(last_row["close"]),
@@ -335,15 +336,11 @@ class _MT5LiveBridge:
                         "signalStrength": strength,
                         "confidence": conf,
                         "rsi": round(float(last_row["rsi"]), 1),
-                        "mtf": mtf,
                         "winRatePct": round(summary.win_rate_pct, 1),
                         "profitFactor": pf_clean,
+                        "netPnlPrice": round(summary.net_pnl_price, 2),
+                        "totalSignals": summary.total_signals,
                         "lastSide": last_trade.signal.side if last_trade else "HOLD",
-                        "lastEntry": float(last_trade.signal.entry) if last_trade else None,
-                        "lastSl": float(last_trade.signal.sl) if last_trade else None,
-                        "lastTp1": float(last_trade.signal.tp1) if last_trade else None,
-                        "lastTp2": float(last_trade.signal.tp2) if last_trade else None,
-                        "lastTp3": float(last_trade.signal.tp3) if last_trade else None,
                     }
                 )
         return results
@@ -400,31 +397,28 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
-    @app.get("/api/scanner")
-    def scanner(
-        symbols: str = Query("XAUUSDm,EURUSDm,GBPUSDm,USDJPYm,BTCUSDm"),
-        timeframe: str = Query("M15"),
+    @app.get("/api/gold/overview")
+    def gold_overview(
+        timeframes: str = Query("M5,M15,M30,H1,H4"),
         bars: int = Query(250, ge=60, le=1000),
         fast_ema: int = Query(9, ge=2, le=100),
         slow_ema: int = Query(21, ge=5, le=200),
         supertrend_mult: float = Query(2.0, ge=0.5, le=6.0),
     ) -> dict[str, Any]:
-        symbol_list = [s.strip() for s in symbols.split(",") if s.strip()]
+        tf_list = [t.strip().upper() for t in timeframes.split(",") if t.strip()]
         params = SignalParams(
             fast_ema=fast_ema,
             slow_ema=slow_ema,
             supertrend_mult=supertrend_mult,
         )
         try:
-            items = bridge.scan_symbols(
-                symbols=symbol_list,
-                timeframe=timeframe,
+            items = bridge.gold_overview(
+                symbol="XAUUSDm",
+                timeframes=tf_list,
                 bars=bars,
                 params=params,
             )
-            return {"timeframe": timeframe.upper(), "items": items}
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            return {"symbol": "XAUUSDm", "items": items}
         except Exception as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
@@ -437,4 +431,4 @@ app = create_app()
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run("exness_mt5.api:app", host="127.0.0.1", port=8001, reload=False)
+    uvicorn.run("exness_mt5.api:app", host="127.0.0.1", port=8000, reload=False)
