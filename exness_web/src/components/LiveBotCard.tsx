@@ -53,6 +53,14 @@ export function LiveBotCard({ bot }: LiveBotCardProps) {
   }
 
   const pnl = bot.totalPnlUsd ?? 0;
+  const budget = bot.budgetUsd ?? 100;
+  const pnlPct = bot.totalPnlPct ?? (budget > 0 ? (pnl / budget) * 100 : 0);
+  const realizedPct =
+    bot.realizedPnlPct ?? (budget > 0 ? ((bot.realizedPnlUsd ?? 0) / budget) * 100 : 0);
+  const floatingPct =
+    bot.floatingPnlPct ?? (budget > 0 ? ((bot.floatingPnlUsd ?? 0) / budget) * 100 : 0);
+  const totalFees = bot.totalFeesUsd ?? 0;
+  const spreadUsd = bot.spreadUsdPerTrade ?? null;
   const openPos = bot.openPositions ?? [];
   const activePos = openPos[0] ?? null;
   const botTrades = bot.botTrades ?? [];
@@ -110,19 +118,32 @@ export function LiveBotCard({ bot }: LiveBotCardProps) {
             </div>
           </div>
           <div className="rounded-md border border-border/60 bg-background/60 p-2">
-            <div className="text-[10px] uppercase text-muted-foreground">Total PnL</div>
+            <div className="text-[10px] uppercase text-muted-foreground">Total Net PnL</div>
             <div
               className={`mt-0.5 font-mono text-sm font-bold ${
                 pnl >= 0 ? "text-emerald-400" : "text-rose-400"
               }`}
             >
-              {pnl >= 0 ? "+" : ""}${pnl.toFixed(2)}
+              {pnl >= 0 ? "+" : ""}${pnl.toFixed(2)}{" "}
+              <span className="text-xs font-semibold">
+                ({pnlPct >= 0 ? "+" : ""}
+                {pnlPct.toFixed(2)}%)
+              </span>
             </div>
           </div>
           <div className="rounded-md border border-border/60 bg-background/60 p-2">
-            <div className="text-[10px] uppercase text-muted-foreground">Realized / Float</div>
+            <div className="text-[10px] uppercase text-muted-foreground">
+              Realized / Float · Fees
+            </div>
             <div className="mt-0.5 font-mono text-xs">
-              ${(bot.realizedPnlUsd ?? 0).toFixed(2)} / ${(bot.floatingPnlUsd ?? 0).toFixed(2)}
+              ${(bot.realizedPnlUsd ?? 0).toFixed(2)} ({realizedPct >= 0 ? "+" : ""}
+              {realizedPct.toFixed(1)}%) / ${(bot.floatingPnlUsd ?? 0).toFixed(2)} (
+              {floatingPct >= 0 ? "+" : ""}
+              {floatingPct.toFixed(1)}%)
+            </div>
+            <div className="mt-0.5 font-mono text-[10px] text-muted-foreground">
+              Comm/Fee: ${Math.abs(totalFees).toFixed(2)}
+              {spreadUsd !== null ? ` · Spread ~${spreadUsd.toFixed(2)}/trade` : ""}
             </div>
           </div>
           <div className="rounded-md border border-border/60 bg-background/60 p-2">
@@ -172,7 +193,9 @@ export function LiveBotCard({ bot }: LiveBotCardProps) {
                   activePos.profitUsd >= 0 ? "text-emerald-400" : "text-rose-400"
                 }`}
               >
-                {activePos.profitUsd >= 0 ? "+" : ""}${activePos.profitUsd.toFixed(2)}
+                {activePos.profitUsd >= 0 ? "+" : ""}${activePos.profitUsd.toFixed(2)} (
+                {activePos.profitUsd >= 0 ? "+" : ""}
+                {((activePos.profitUsd / budget) * 100).toFixed(2)}%)
               </span>
             </div>
 
@@ -191,7 +214,10 @@ export function LiveBotCard({ bot }: LiveBotCardProps) {
                 <div className="text-[10px] font-sans uppercase text-rose-300">Stop Loss (SL)</div>
                 <div className="font-semibold text-rose-400">
                   {activePos.sl > 0 ? activePos.sl.toFixed(2) : "None"}{" "}
-                  <span className="text-[10px] opacity-80">(-${posMeta.riskUsd.toFixed(2)})</span>
+                  <span className="text-[10px] opacity-80">
+                    (-${posMeta.riskUsd.toFixed(2)} / -
+                    {((posMeta.riskUsd / budget) * 100).toFixed(1)}%)
+                  </span>
                 </div>
               </div>
               <div className="rounded border border-emerald-500/30 bg-emerald-500/5 px-2 py-1.5">
@@ -200,7 +226,10 @@ export function LiveBotCard({ bot }: LiveBotCardProps) {
                 </div>
                 <div className="font-semibold text-emerald-400">
                   {activePos.tp > 0 ? activePos.tp.toFixed(2) : "None"}{" "}
-                  <span className="text-[10px] opacity-80">(+${posMeta.rewardUsd.toFixed(2)})</span>
+                  <span className="text-[10px] opacity-80">
+                    (+${posMeta.rewardUsd.toFixed(2)} / +
+                    {((posMeta.rewardUsd / budget) * 100).toFixed(1)}%)
+                  </span>
                 </div>
               </div>
               <div className="rounded border border-border/50 bg-card/70 px-2 py-1.5">
@@ -269,57 +298,73 @@ export function LiveBotCard({ bot }: LiveBotCardProps) {
                     <TableHead>Lot</TableHead>
                     <TableHead>Entry</TableHead>
                     <TableHead>Exit</TableHead>
+                    <TableHead>Fees ($)</TableHead>
                     <TableHead>Result</TableHead>
-                    <TableHead>PnL ($)</TableHead>
+                    <TableHead>Net PnL ($)</TableHead>
+                    <TableHead>ROI (%)</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {visibleTrades.map((tr) => (
-                    <TableRow key={tr.positionId}>
-                      <TableCell className="font-mono text-muted-foreground">
-                        {tr.closeTime}
-                      </TableCell>
-                      <TableCell className="font-semibold">{tr.symbol}</TableCell>
-                      <TableCell>
-                        {tr.timeframe ? (
-                          <Badge variant="gold" className="font-mono">
-                            {tr.timeframe}
+                  {visibleTrades.map((tr) => {
+                    const roi = tr.roiPct ?? (budget > 0 ? (tr.profitUsd / budget) * 100 : 0);
+                    return (
+                      <TableRow key={tr.positionId}>
+                        <TableCell className="font-mono text-muted-foreground">
+                          {tr.closeTime}
+                        </TableCell>
+                        <TableCell className="font-semibold">{tr.symbol}</TableCell>
+                        <TableCell>
+                          {tr.timeframe ? (
+                            <Badge variant="gold" className="font-mono">
+                              {tr.timeframe}
+                            </Badge>
+                          ) : (
+                            <span className="text-muted-foreground">--</span>
+                          )}
+                        </TableCell>
+                        <TableCell className="text-foreground">
+                          {tr.strategy || tr.tag || "Manual / Test"}
+                        </TableCell>
+                        <TableCell>
+                          <Badge variant={tr.side === "BUY" ? "bull" : "bear"}>{tr.side}</Badge>
+                        </TableCell>
+                        <TableCell className="font-mono">{tr.volume}</TableCell>
+                        <TableCell className="font-mono">{tr.entryPrice.toFixed(2)}</TableCell>
+                        <TableCell className="font-mono">{tr.exitPrice.toFixed(2)}</TableCell>
+                        <TableCell className="font-mono text-muted-foreground">
+                          ${Math.abs(tr.feesUsd ?? 0).toFixed(2)}
+                        </TableCell>
+                        <TableCell>
+                          <Badge
+                            variant={
+                              tr.outcome === "WIN"
+                                ? "bull"
+                                : tr.outcome === "LOSS"
+                                  ? "bear"
+                                  : "secondary"
+                            }
+                          >
+                            {tr.outcome}
                           </Badge>
-                        ) : (
-                          <span className="text-muted-foreground">--</span>
-                        )}
-                      </TableCell>
-                      <TableCell className="text-foreground">
-                        {tr.strategy || tr.tag || "Manual / Test"}
-                      </TableCell>
-                      <TableCell>
-                        <Badge variant={tr.side === "BUY" ? "bull" : "bear"}>{tr.side}</Badge>
-                      </TableCell>
-                      <TableCell className="font-mono">{tr.volume}</TableCell>
-                      <TableCell className="font-mono">{tr.entryPrice.toFixed(2)}</TableCell>
-                      <TableCell className="font-mono">{tr.exitPrice.toFixed(2)}</TableCell>
-                      <TableCell>
-                        <Badge
-                          variant={
-                            tr.outcome === "WIN"
-                              ? "bull"
-                              : tr.outcome === "LOSS"
-                                ? "bear"
-                                : "secondary"
-                          }
+                        </TableCell>
+                        <TableCell
+                          className={`font-mono font-semibold ${
+                            tr.profitUsd >= 0 ? "text-emerald-400" : "text-rose-400"
+                          }`}
                         >
-                          {tr.outcome}
-                        </Badge>
-                      </TableCell>
-                      <TableCell
-                        className={`font-mono font-semibold ${
-                          tr.profitUsd >= 0 ? "text-emerald-400" : "text-rose-400"
-                        }`}
-                      >
-                        {tr.profitUsd >= 0 ? "+" : ""}${tr.profitUsd.toFixed(2)}
-                      </TableCell>
-                    </TableRow>
-                  ))}
+                          {tr.profitUsd >= 0 ? "+" : ""}${tr.profitUsd.toFixed(2)}
+                        </TableCell>
+                        <TableCell
+                          className={`font-mono font-semibold ${
+                            roi >= 0 ? "text-emerald-400" : "text-rose-400"
+                          }`}
+                        >
+                          {roi >= 0 ? "+" : ""}
+                          {roi.toFixed(2)}%
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })}
                 </TableBody>
               </Table>
             )}

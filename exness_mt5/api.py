@@ -172,7 +172,7 @@ class _MT5LiveBridge:
         order_lookup = _load_order_signal_lookup()
         for p in raw_pos:
             if int(getattr(p, "magic", 0)) == 20260002:
-                prof = float(getattr(p, "profit", 0.0))
+                prof = float(getattr(p, "profit", 0.0)) + float(getattr(p, "swap", 0.0))
                 floating_usd += prof
                 comment_str = str(getattr(p, "comment", ""))
                 tf_label, strat_label = _parse_signal_meta(comment_str, order_lookup, int(p.ticket))
@@ -215,8 +215,13 @@ class _MT5LiveBridge:
             "floatingPnlUsd": round(floating_usd, 4),
         }
 
-    def get_trade_history(self, magic_number: int = 20260002, days: int = 14) -> dict[str, Any]:
-        """Fetch real MT5 closed trades paired by position_id (bot-only and full account)."""
+    def get_trade_history(
+        self,
+        magic_number: int = 20260002,
+        days: int = 14,
+        budget_usd: float = 100.0,
+    ) -> dict[str, Any]:
+        """Fetch real MT5 closed trades paired by position_id with open+close fees and ROI%."""
         now_ts = int(time.time())
         start_ts = now_ts - days * 86400
         with self._lock:
@@ -249,12 +254,25 @@ class _MT5LiveBridge:
             in_d = pair["in"]
             last_out = outs[-1]
             magic = int(getattr(in_d or last_out, "magic", 0))
-            profit = sum(
-                float(getattr(o, "profit", 0.0))
+
+            open_fees = (
+                float(getattr(in_d, "commission", 0.0))
+                + float(getattr(in_d, "fee", 0.0))
+                + float(getattr(in_d, "swap", 0.0))
+                if in_d is not None
+                else 0.0
+            )
+            close_fees = sum(
+                float(getattr(o, "commission", 0.0))
+                + float(getattr(o, "fee", 0.0))
                 + float(getattr(o, "swap", 0.0))
-                + float(getattr(o, "commission", 0.0))
                 for o in outs
             )
+            total_fees = open_fees + close_fees
+            gross_profit = sum(float(getattr(o, "profit", 0.0)) for o in outs)
+            net_profit = gross_profit + total_fees
+            roi_pct = (net_profit / budget_usd * 100.0) if budget_usd > 0 else 0.0
+
             if in_d is not None:
                 side = "BUY" if int(getattr(in_d, "type", 0)) == deal_buy else "SELL"
                 entry_px = float(getattr(in_d, "price", 0.0))
@@ -280,8 +298,11 @@ class _MT5LiveBridge:
                 "openTime": datetime.fromtimestamp(open_ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
                 "closeTime": datetime.fromtimestamp(close_ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
                 "closeTs": close_ts,
-                "profitUsd": round(profit, 2),
-                "outcome": "WIN" if profit > 0 else ("BE" if abs(profit) < 1e-6 else "LOSS"),
+                "grossProfitUsd": round(gross_profit, 2),
+                "feesUsd": round(total_fees, 2),
+                "profitUsd": round(net_profit, 2),
+                "roiPct": round(roi_pct, 2),
+                "outcome": "WIN" if net_profit > 0 else ("BE" if abs(net_profit) < 1e-6 else "LOSS"),
                 "tag": tag,
                 "timeframe": tf_label,
                 "strategy": strat_label,
@@ -354,9 +375,21 @@ class _MT5LiveBridge:
             if closed_rates is None or len(closed_rates) == 0:
                 raise RuntimeError(f"No bars for {symbol} {tf_key}: {mt5.last_error()}")
 
+        # Deduct real live MT5 bid/ask spread in backtrack calculations
+        live_spread = max(0.0, float(tick.ask) - float(tick.bid)) if tick is not None else 0.0
+        eff_params = SignalParams(
+            strategy=params.strategy,
+            use_filters=params.use_filters,
+            session_only=params.session_only,
+            fast_ema=params.fast_ema,
+            slow_ema=params.slow_ema,
+            supertrend_mult=params.supertrend_mult,
+            spread_cost=live_spread,
+        )
+
         closed_df = _rates_to_df(closed_rates)
-        enriched = compute_indicators(closed_df, params)
-        summary = backtrack_signals(closed_df, symbol=symbol, timeframe=tf_key, params=params)
+        enriched = compute_indicators(closed_df, eff_params)
+        summary = backtrack_signals(closed_df, symbol=symbol, timeframe=tf_key, params=eff_params)
 
         time_by_str = dict(zip(closed_df["time_str"], closed_df["time"].astype(int), strict=False))
 
@@ -505,6 +538,13 @@ class _MT5LiveBridge:
                 "losses": summary.losses,
                 "winRatePct": round(summary.win_rate_pct, 1),
                 "netPnlPrice": round(summary.net_pnl_price, 5),
+                "netPnlPct": round(
+                    (summary.net_pnl_price / summary.latest_close * 100.0)
+                    if summary.latest_close > 0
+                    else 0.0,
+                    2,
+                ),
+                "spreadDeducted": round(live_spread, 5),
                 "profitFactor": pf_clean,
                 "latestBarTime": summary.latest_bar_time,
                 "latestClose": summary.latest_close,
@@ -543,8 +583,18 @@ class _MT5LiveBridge:
                     continue
 
                 df = _rates_to_df(rates)
-                enr = compute_indicators(df, params)
-                summary = backtrack_signals(df, symbol=symbol, timeframe=tf_key, params=params)
+                ov_spread = max(0.0, float(tick.ask) - float(tick.bid)) if tick is not None else 0.0
+                ov_params = SignalParams(
+                    strategy=params.strategy,
+                    use_filters=params.use_filters,
+                    session_only=params.session_only,
+                    fast_ema=params.fast_ema,
+                    slow_ema=params.slow_ema,
+                    supertrend_mult=params.supertrend_mult,
+                    spread_cost=ov_spread,
+                )
+                enr = compute_indicators(df, ov_params)
+                summary = backtrack_signals(df, symbol=symbol, timeframe=tf_key, params=ov_params)
                 last_row = enr.iloc[-1]
                 trend_bull = int(last_row["st_trend"]) == 1
                 conf = int(last_row["confidence"])
@@ -684,14 +734,29 @@ def create_app(
                 data["leverage"] = snap["account"]["leverage"]
             data["openPositions"] = snap["openPositions"]
             data["floatingPnlUsd"] = snap["floatingPnlUsd"]
+            budget = float(data.get("budgetUsd", 100.0))
             realized = float(data.get("realizedPnlUsd", 0.0))
-            total = realized + float(snap["floatingPnlUsd"])
+            floating = float(snap["floatingPnlUsd"])
+            total = realized + floating
             data["totalPnlUsd"] = round(total, 4)
-            data["allocatedEquityUsd"] = round(float(data.get("budgetUsd", 100.0)) + total, 2)
+            data["totalPnlPct"] = round((total / budget * 100.0) if budget > 0 else 0.0, 2)
+            data["realizedPnlPct"] = round((realized / budget * 100.0) if budget > 0 else 0.0, 2)
+            data["floatingPnlPct"] = round((floating / budget * 100.0) if budget > 0 else 0.0, 2)
+            data["allocatedEquityUsd"] = round(budget + total, 2)
             data["updatedAt"] = datetime.now(tz=timezone.utc).isoformat()
-            hist = bridge.get_trade_history(int(data.get("magicNumber", 20260002)))
+            if snap["tick"] is not None:
+                spread_px = float(snap["tick"]["spread"])
+                lot = float(data.get("lotSize", 0.01))
+                data["spreadUsdPerTrade"] = round(
+                    spread_px * lot * (100.0 if "XAU" in sym else 1.0), 4
+                )
+            hist = bridge.get_trade_history(
+                int(data.get("magicNumber", 20260002)),
+                budget_usd=budget,
+            )
             data["botTrades"] = hist["botTrades"]
             data["allTrades"] = hist["allTrades"]
+            data["totalFeesUsd"] = round(sum(float(t.get("feesUsd", 0.0)) for t in hist["botTrades"]), 4)
         except Exception:
             pass
         return data

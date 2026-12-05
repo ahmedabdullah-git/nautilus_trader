@@ -147,14 +147,39 @@ class DemoLiveTrader:
 
     def _get_closed_deals(self) -> list[dict[str, Any]]:
         deals = self.mt5.history_deals_get(self.started_at_ts - 60, int(time.time()) + 3600) or ()
-        closed: list[dict[str, Any]] = []
+        deal_entry_in = getattr(self.mt5, "DEAL_ENTRY_IN", 0)
         deal_entry_out = getattr(self.mt5, "DEAL_ENTRY_OUT", 1)
+
+        # Pair open + close deals by position_id so opening commission/fee is included
+        in_fees_by_pos: dict[int, float] = {}
+        for d in deals:
+            if int(getattr(d, "magic", 0)) != self.bot_config.magic_number:
+                continue
+            if int(getattr(d, "entry", -1)) == deal_entry_in:
+                pos_id = int(getattr(d, "position_id", 0) or 0)
+                if pos_id > 0:
+                    in_fees_by_pos[pos_id] = in_fees_by_pos.get(pos_id, 0.0) + (
+                        float(getattr(d, "commission", 0.0))
+                        + float(getattr(d, "fee", 0.0))
+                        + float(getattr(d, "swap", 0.0))
+                    )
+
+        closed: list[dict[str, Any]] = []
         for d in deals:
             if int(getattr(d, "magic", 0)) != self.bot_config.magic_number:
                 continue
             if int(getattr(d, "entry", -1)) != deal_entry_out:
                 continue
-            profit = float(getattr(d, "profit", 0.0)) + float(getattr(d, "swap", 0.0)) + float(getattr(d, "commission", 0.0))
+            pos_id = int(getattr(d, "position_id", 0) or 0)
+            out_fees = (
+                float(getattr(d, "commission", 0.0))
+                + float(getattr(d, "fee", 0.0))
+                + float(getattr(d, "swap", 0.0))
+            )
+            open_fees = in_fees_by_pos.pop(pos_id, 0.0)
+            total_fees = open_fees + out_fees
+            gross_profit = float(getattr(d, "profit", 0.0))
+            net_profit = gross_profit + total_fees
             closed.append(
                 {
                     "deal": int(d.ticket),
@@ -162,7 +187,9 @@ class DemoLiveTrader:
                     "symbol": str(d.symbol),
                     "price": float(d.price),
                     "volume": float(d.volume),
-                    "profitUsd": round(profit, 4),
+                    "grossProfitUsd": round(gross_profit, 4),
+                    "feesUsd": round(total_fees, 4),
+                    "profitUsd": round(net_profit, 4),
                     "comment": str(getattr(d, "comment", "")),
                     "time": datetime.fromtimestamp(int(d.time), tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
                 }
@@ -276,9 +303,16 @@ class DemoLiveTrader:
         closed_deals = self._get_closed_deals()
 
         realized_usd = sum(d["profitUsd"] for d in closed_deals)
-        floating_usd = sum(float(getattr(p, "profit", 0.0)) for p in positions)
+        total_fees_usd = sum(float(d.get("feesUsd", 0.0)) for d in closed_deals)
+        floating_usd = sum(
+            float(getattr(p, "profit", 0.0)) + float(getattr(p, "swap", 0.0)) for p in positions
+        )
         total_pnl_usd = realized_usd + floating_usd
-        allocated_equity = self.bot_config.budget_usd + total_pnl_usd
+        budget = self.bot_config.budget_usd
+        allocated_equity = budget + total_pnl_usd
+        total_pnl_pct = (total_pnl_usd / budget * 100.0) if budget > 0 else 0.0
+        realized_pnl_pct = (realized_usd / budget * 100.0) if budget > 0 else 0.0
+        floating_pnl_pct = (floating_usd / budget * 100.0) if budget > 0 else 0.0
 
         wins = sum(1 for d in closed_deals if d["profitUsd"] > 0)
         losses = sum(1 for d in closed_deals if d["profitUsd"] <= 0)
@@ -339,8 +373,12 @@ class DemoLiveTrader:
             "riskReward": "1:2",
             "allocatedEquityUsd": round(allocated_equity, 2),
             "realizedPnlUsd": round(realized_usd, 4),
+            "realizedPnlPct": round(realized_pnl_pct, 2),
             "floatingPnlUsd": round(floating_usd, 4),
+            "floatingPnlPct": round(floating_pnl_pct, 2),
             "totalPnlUsd": round(total_pnl_usd, 4),
+            "totalPnlPct": round(total_pnl_pct, 2),
+            "totalFeesUsd": round(total_fees_usd, 4),
             "closedTrades": len(closed_deals),
             "wins": wins,
             "losses": losses,
