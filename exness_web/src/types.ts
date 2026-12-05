@@ -236,6 +236,10 @@ export interface LiveBotSelectorStatus {
   m15Adx: number | null;
   m15EmaBias: "BUY" | "SELL" | "NEUTRAL";
   m15StTrend: "BUY" | "SELL" | "NEUTRAL";
+  htfMacro?: "BUY" | "SELL" | "NEUTRAL" | "ANY";
+  h1Bias?: "BUY" | "SELL" | "NEUTRAL";
+  h4Bias?: "BUY" | "SELL" | "NEUTRAL";
+  weekendPaused?: boolean;
   ltfPaused: boolean;
   ltfCooldownUntilUtc: string | null;
 }

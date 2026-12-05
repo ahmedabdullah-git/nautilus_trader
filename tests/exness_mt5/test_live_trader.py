@@ -26,6 +26,8 @@ class FakeBotMT5:
     TIMEFRAME_M5 = 5
     TIMEFRAME_M15 = 15
     TIMEFRAME_M30 = 30
+    TIMEFRAME_H1 = 16385
+    TIMEFRAME_H4 = 16388
     TRADE_ACTION_DEAL = 1
     ORDER_TYPE_BUY = 0
     ORDER_TYPE_SELL = 1
@@ -377,3 +379,37 @@ def test_m15_ema200_trend_shift_exit(tmp_path: Path) -> None:
     assert mt5.sent_requests[0]["type"] == FakeBotMT5.ORDER_TYPE_SELL
     assert mt5.sent_requests[0]["comment"] == "nt-m15-e200-exit"
     assert trader.recent_events[-1]["event"] == "TREND_SHIFT_EXIT"
+
+
+def test_row7_weekday_only_and_htf_macro_gate(tmp_path: Path) -> None:
+    mt5 = FakeBotMT5(trade_mode=0)
+    trader = DemoLiveTrader(
+        ExnessMT5Config(),
+        LiveBotConfig(guards=MarketGuardConfig(fetch_live_calendar=False)),
+        mt5_module=mt5,
+        state_path=tmp_path / "r7.json",
+        events_path=tmp_path / "r7.jsonl",
+    )
+
+    # 1) Saturday blocked, Monday allowed
+    sat = datetime(2026, 12, 5, 14, 0, tzinfo=timezone.utc)
+    mon = datetime(2026, 12, 7, 14, 0, tzinfo=timezone.utc)
+    assert trader._is_entry_window_open(sat) is False
+    assert trader._is_entry_window_open(mon) is True
+
+    # 2) HTF macro gate blocks counter-trend trades on ALL timeframes (including M15)
+    cands = [
+        {"timeframe": "M15", "strategy": "cci_hook", "side": "BUY", "confidence": 90},
+        {"timeframe": "M5", "strategy": "alligator_aroon_adx", "side": "BUY", "confidence": 85},
+    ]
+    assert trader._select_best_signal(cands, {"side": "BUY"}, False, htf_macro={"side": "SELL"}) is None
+    assert trader._select_best_signal(cands, {"side": "BUY"}, False, htf_macro={"side": "NEUTRAL"}) is None
+    ok = trader._select_best_signal(cands, {"side": "BUY"}, False, htf_macro={"side": "BUY"})
+    assert ok is not None and ok["timeframe"] == "M15" and ok["htfMacro"] == "BUY"
+
+    # 3) Weekend step exposes weekendPaused=True and H4/H1 bias
+    trader.connect()
+    st_sat = trader.step(now_utc=sat)
+    assert st_sat["selectorStatus"]["weekendPaused"] is True
+    assert st_sat["entryWindowUtc"] == "Mon-Fri UTC"
+    assert st_sat["selectorStatus"]["htfMacro"] in ("BUY", "SELL", "NEUTRAL")
