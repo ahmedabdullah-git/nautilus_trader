@@ -221,6 +221,9 @@ class _MT5LiveBridge:
         trend_bull = int(last_row["st_trend"]) == 1
         conf = int(last_row["confidence"])
         atr_ratio = float(last_row["atr_ratio"])
+        hurst_val = float(last_row["hurst"])
+        adx_val = float(last_row["adx"])
+        market_mode = "TRENDING" if hurst_val > 0.55 else ("RANGING" if hurst_val < 0.45 else "NOISE")
         vol_regime = "HIGH" if atr_ratio >= 1.25 else ("LOW" if atr_ratio <= 0.75 else "NORMAL")
         signal_strength = _classify_signal_strength(trend_bull, summary.latest_signal, conf)
 
@@ -266,6 +269,11 @@ class _MT5LiveBridge:
                 "volatility": vol_regime,
                 "atrRatio": round(atr_ratio, 2),
                 "rsi": round(float(last_row["rsi"]), 1),
+                "adx": round(adx_val, 1),
+                "hurst": round(hurst_val, 2),
+                "marketMode": market_mode,
+                "strategy": params.strategy,
+                "useFilters": params.use_filters,
                 "confidence": conf,
                 "signalStrength": signal_strength,
                 "mtf": mtf,
@@ -379,8 +387,12 @@ def create_app(
         fast_ema: int = Query(9, ge=2, le=100),
         slow_ema: int = Query(21, ge=5, le=200),
         supertrend_mult: float = Query(2.0, ge=0.5, le=6.0),
+        strategy: str = Query("trend"),
+        use_filters: bool = Query(False),
     ) -> dict[str, Any]:
         params = SignalParams(
+            strategy=strategy,
+            use_filters=use_filters,
             fast_ema=fast_ema,
             slow_ema=slow_ema,
             supertrend_mult=supertrend_mult,
@@ -404,9 +416,13 @@ def create_app(
         fast_ema: int = Query(9, ge=2, le=100),
         slow_ema: int = Query(21, ge=5, le=200),
         supertrend_mult: float = Query(2.0, ge=0.5, le=6.0),
+        strategy: str = Query("trend"),
+        use_filters: bool = Query(False),
     ) -> dict[str, Any]:
         tf_list = [t.strip().upper() for t in timeframes.split(",") if t.strip()]
         params = SignalParams(
+            strategy=strategy,
+            use_filters=use_filters,
             fast_ema=fast_ema,
             slow_ema=slow_ema,
             supertrend_mult=supertrend_mult,

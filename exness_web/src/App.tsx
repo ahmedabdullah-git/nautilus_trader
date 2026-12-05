@@ -189,11 +189,12 @@ export function App() {
               <Card>
                 <CardContent className="p-3">
                   <div className="text-[11px] uppercase tracking-wider text-muted-foreground">
-                    Volatility / RSI
+                    Regime (Hurst / ADX / RSI)
                   </div>
                   <div className="mt-1 flex items-center gap-1.5 text-sm font-semibold">
                     <Activity className="h-3.5 w-3.5 text-amber-400" />
-                    {data.regime.volatility} ({data.regime.atrRatio}×) · RSI {data.regime.rsi}
+                    {data.regime.marketMode} (H={data.regime.hurst}) · ADX {data.regime.adx} · RSI{" "}
+                    {data.regime.rsi}
                   </div>
                 </CardContent>
               </Card>
