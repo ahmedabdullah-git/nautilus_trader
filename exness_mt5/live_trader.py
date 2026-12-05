@@ -21,8 +21,11 @@ from exness_mt5.signal_strategy import (
 
 
 BOT_MAGIC_NUMBER = 20260002
+GOLD_BOT_MAGIC_NUMBER = 20260003
 STATE_FILE = Path("logs") / "btc_live_bot.json"
 EVENTS_FILE = Path("logs") / "btc_live_trades.jsonl"
+GOLD_STATE_FILE = Path("logs") / "gold_live_bot.json"
+GOLD_EVENTS_FILE = Path("logs") / "gold_live_trades.jsonl"
 
 
 @dataclass(frozen=True)
@@ -42,10 +45,16 @@ DEFAULT_BTC_SLOTS: tuple[StrategySlot, ...] = (
     StrategySlot(timeframe="M1", strategy="vwap_pullback", sl_atr_mult=2.0, tp_atr_mult=4.0),
 )
 
+DEFAULT_GOLD_DAYTRADE_SLOTS: tuple[StrategySlot, ...] = (
+    StrategySlot(timeframe="M15", strategy="kama_hma", sl_atr_mult=2.0, tp_atr_mult=4.0, bars=300),
+    StrategySlot(timeframe="M15", strategy="vwap_pullback", sl_atr_mult=2.0, tp_atr_mult=4.0, bars=300),
+    StrategySlot(timeframe="M30", strategy="vwap_pullback", sl_atr_mult=2.0, tp_atr_mult=4.0, bars=300),
+)
+
 
 @dataclass(frozen=True)
 class LiveBotConfig:
-    """Risk and execution bounds for the live Demo BTC tester."""
+    """Risk and execution bounds for the live Demo BTC / Gold Day-Trade tester."""
 
     symbol: str = "BTCUSDm"
     budget_usd: float = 100.0
@@ -55,6 +64,11 @@ class LiveBotConfig:
     magic_number: int = BOT_MAGIC_NUMBER
     poll_seconds: float = 5.0
     deviation: int = 50
+    day_trade: bool = False
+    entry_start_utc: int = 7
+    entry_end_utc: int = 16
+    flat_hour_utc: int = 20
+    flat_minute_utc: int = 30
     slots: tuple[StrategySlot, ...] = DEFAULT_BTC_SLOTS
 
 
@@ -297,9 +311,64 @@ class DemoLiveTrader:
         self._log_event(payload)
         return payload
 
-    def step(self) -> dict[str, Any]:
-        """Run one poll cycle: sync MT5 state, enforce $100 drawdown cap, evaluate new closed bars."""
+    def _is_entry_window_open(self, now_utc: datetime) -> bool:
+        if not self.bot_config.day_trade:
+            return True
+        if now_utc.weekday() >= 5:  # Saturday/Sunday
+            return False
+        return self.bot_config.entry_start_utc <= now_utc.hour <= self.bot_config.entry_end_utc
+
+    def _is_eod_flatten_time(self, now_utc: datetime) -> bool:
+        if not self.bot_config.day_trade:
+            return False
+        return (now_utc.hour, now_utc.minute) >= (
+            self.bot_config.flat_hour_utc,
+            self.bot_config.flat_minute_utc,
+        )
+
+    def _close_position(self, pos: Any, reason: str) -> dict[str, Any] | None:
+        sym = str(pos.symbol)
+        tick = self.mt5.symbol_info_tick(sym)
+        if tick is None:
+            return None
+        is_buy = int(pos.type) == getattr(self.mt5, "POSITION_TYPE_BUY", 0)
+        close_type = self.mt5.ORDER_TYPE_SELL if is_buy else self.mt5.ORDER_TYPE_BUY
+        price = float(tick.bid) if is_buy else float(tick.ask)
+        req = {
+            "action": self.mt5.TRADE_ACTION_DEAL,
+            "symbol": sym,
+            "position": int(pos.ticket),
+            "volume": float(pos.volume),
+            "type": close_type,
+            "price": price,
+            "deviation": self.bot_config.deviation,
+            "magic": self.bot_config.magic_number,
+            "comment": reason[:30],
+            "type_time": self.mt5.ORDER_TIME_GTC,
+            "type_filling": self.mt5.ORDER_FILLING_IOC,
+        }
+        res = self.mt5.order_send(req)
+        payload = {
+            "event": "EOD_FLATTENED",
+            "reason": reason,
+            "ticket": int(pos.ticket),
+            "retcode": int(getattr(res, "retcode", -1)) if res is not None else -1,
+            "price": float(getattr(res, "price", price)) if res is not None else price,
+        }
+        self._log_event(payload)
+        return payload
+
+    def step(self, now_utc: datetime | None = None) -> dict[str, Any]:
+        """Run one poll cycle: sync MT5 state, enforce $100 drawdown & day-trade rules, evaluate bars."""
+        now = now_utc if now_utc is not None else datetime.now(tz=timezone.utc)
         positions = self._get_bot_positions()
+
+        # Day-trade EOD flatten before rollover (default 20:30 UTC)
+        if positions and self._is_eod_flatten_time(now):
+            for pos in positions:
+                self._close_position(pos, "nt-eod-flat")
+            positions = self._get_bot_positions()
+
         closed_deals = self._get_closed_deals()
 
         realized_usd = sum(d["profitUsd"] for d in closed_deals)
@@ -325,8 +394,9 @@ class DemoLiveTrader:
             )
             self._log_event({"event": "HALTED", "reason": self.halted_reason})
 
-        # Evaluate slots in priority order when flat and not halted
-        if self.halted_reason is None and len(positions) < self.bot_config.max_open_positions:
+        # Evaluate slots in priority order when flat, not halted, and inside day-trade window
+        entry_allowed = self._is_entry_window_open(now)
+        if self.halted_reason is None and entry_allowed and len(positions) < self.bot_config.max_open_positions:
             for slot in self.bot_config.slots:
                 sig = self._evaluate_slot(slot)
                 if sig is not None:
@@ -334,7 +404,7 @@ class DemoLiveTrader:
                     positions = self._get_bot_positions()
                     break
         else:
-            # Advance bar trackers without trading while already in a position
+            # Advance bar trackers without trading while already in a position or outside session
             for slot in self.bot_config.slots:
                 mt5_tf = getattr(self.mt5, MT5_TIMEFRAMES[slot.timeframe])
                 rates = self.mt5.copy_rates_from_pos(self.bot_config.symbol, mt5_tf, 1, 2)
@@ -371,6 +441,17 @@ class DemoLiveTrader:
             "lotSize": self.bot_config.lot_size,
             "leverage": int(getattr(acct, "leverage", 0)) if acct is not None else None,
             "riskReward": "1:2",
+            "dayTrade": self.bot_config.day_trade,
+            "entryWindowUtc": (
+                f"{self.bot_config.entry_start_utc:02d}:00-{self.bot_config.entry_end_utc:02d}:59 UTC"
+                if self.bot_config.day_trade
+                else "24/7"
+            ),
+            "flatAtUtc": (
+                f"{self.bot_config.flat_hour_utc:02d}:{self.bot_config.flat_minute_utc:02d} UTC"
+                if self.bot_config.day_trade
+                else None
+            ),
             "allocatedEquityUsd": round(allocated_equity, 2),
             "realizedPnlUsd": round(realized_usd, 4),
             "realizedPnlPct": round(realized_pnl_pct, 2),
@@ -430,7 +511,12 @@ class DemoLiveTrader:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Live Demo BTCUSDm trader ($100 budget cap)")
+    parser = argparse.ArgumentParser(description="Live Demo BTC / Gold Day-Trade trader")
+    parser.add_argument(
+        "--gold-daytrade",
+        action="store_true",
+        help="Use Gold (XAUUSDm) day-trade preset (M15 KAMA+HMA, M15/M30 VWAP, 07-16 UTC entries, 20:30 UTC EOD flat)",
+    )
     parser.add_argument("--symbol", default="BTCUSDm")
     parser.add_argument("--budget", type=float, default=100.0)
     parser.add_argument("--max-dd", type=float, default=25.0)
@@ -440,14 +526,32 @@ def main() -> None:
     args = parser.parse_args()
 
     mt5_cfg = ExnessMT5Config.from_env()
-    bot_cfg = LiveBotConfig(
-        symbol=args.symbol,
-        budget_usd=args.budget,
-        max_drawdown_usd=args.max_dd,
-        lot_size=args.lot,
-        poll_seconds=args.poll,
-    )
-    trader = DemoLiveTrader(mt5_cfg, bot_cfg)
+    if args.gold_daytrade:
+        bot_cfg = LiveBotConfig(
+            symbol="XAUUSDm",
+            budget_usd=args.budget,
+            max_drawdown_usd=args.max_dd,
+            lot_size=args.lot,
+            magic_number=GOLD_BOT_MAGIC_NUMBER,
+            poll_seconds=args.poll,
+            day_trade=True,
+            slots=DEFAULT_GOLD_DAYTRADE_SLOTS,
+        )
+        trader = DemoLiveTrader(
+            mt5_cfg,
+            bot_cfg,
+            state_path=GOLD_STATE_FILE,
+            events_path=GOLD_EVENTS_FILE,
+        )
+    else:
+        bot_cfg = LiveBotConfig(
+            symbol=args.symbol,
+            budget_usd=args.budget,
+            max_drawdown_usd=args.max_dd,
+            lot_size=args.lot,
+            poll_seconds=args.poll,
+        )
+        trader = DemoLiveTrader(mt5_cfg, bot_cfg)
     if args.once:
         trader.connect()
         try:
