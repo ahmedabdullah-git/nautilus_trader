@@ -17,6 +17,7 @@ from exness_mt5.binance_trader import (
     round_step,
     round_tick,
 )
+from exness_mt5.live_trader import evaluate_signal_candidates, format_decision_log_line
 from exness_mt5.market_guards import MarketGuardConfig
 
 
@@ -181,3 +182,158 @@ def test_binance_max_drawdown_halts_bot(tmp_path: Path) -> None:
     assert st["lotSize"] == 0.01
     assert st["notionalUsd"] == 425.0
     assert st["realizedPnlUsd"] == pytest.approx(-105.4, abs=0.01)
+
+
+def test_evaluate_signal_candidates_records_selected_outscored_and_rejected() -> None:
+    candidates = [
+        {
+            "slot": "M15:cci_hook",
+            "timeframe": "M15",
+            "strategy": "cci_hook",
+            "side": "SELL",
+            "barTime": "2026-12-05 18:15",
+            "confidence": 85,
+            "rsi": 42.0,
+            "atr": 180.0,
+        },
+        {
+            "slot": "M5:alligator_aroon_adx",
+            "timeframe": "M5",
+            "strategy": "alligator_aroon_adx",
+            "side": "SELL",
+            "barTime": "2026-12-05 18:15",
+            "confidence": 80,
+            "rsi": 45.0,
+            "atr": 120.0,
+        },
+        {
+            "slot": "M1:stoch_pullback",
+            "timeframe": "M1",
+            "strategy": "stoch_pullback",
+            "side": "BUY",
+            "barTime": "2026-12-05 18:15",
+            "confidence": 65,
+            "rsi": 55.0,
+            "atr": 50.0,
+        },
+    ]
+    winner, decision = evaluate_signal_candidates(
+        candidates,
+        min_confidence=70,
+        m15_consensus={"side": "SELL"},
+        ltf_in_cooldown=False,
+        htf_macro={"side": "SELL"},
+        require_htf_macro_gate=True,
+        require_m15_consensus_for_ltf=True,
+    )
+    assert winner is not None
+    assert decision is not None
+    assert winner["slot"] == "M15:cci_hook"
+    assert winner["score"] == 117  # 85 + 20 + 12
+    assert decision["winner"]["slot"] == "M15:cci_hook"
+    assert decision["candidatesCount"] == 3
+    assert decision["eligibleCount"] == 2
+
+    by_slot = {row["slot"]: row for row in decision["evaluated"]}
+    assert by_slot["M15:cci_hook"]["status"] == "SELECTED"
+    assert by_slot["M5:alligator_aroon_adx"]["status"] == "OUTSCORED"
+    assert "Outscored by M15:cci_hook (117 vs 98)" in by_slot["M5:alligator_aroon_adx"]["reason"]
+    assert by_slot["M1:stoch_pullback"]["status"] == "REJECTED"
+    assert "conf 65 < 70" in by_slot["M1:stoch_pullback"]["reason"]
+    assert "htfMacro=SELL" in by_slot["M1:stoch_pullback"]["reason"]
+    assert "m15Boss=SELL" in by_slot["M1:stoch_pullback"]["reason"]
+
+    log_line = format_decision_log_line(decision)
+    assert "winner=M15:cci_hook SELL (score=117)" in log_line
+    assert "[OUTSCORED:" in log_line
+    assert "[REJECTED:" in log_line
+
+
+def test_binance_step_logs_signal_decision_and_slot_snapshots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    client = FakeBinanceClient()
+    events_file = tmp_path / "events.jsonl"
+    state_file = tmp_path / "state.json"
+    trader = BinanceDemoLiveTrader(
+        client,  # type: ignore[arg-type]
+        BinanceBotConfig(
+            margin_usd=100.0,
+            leverage=10,
+            guards=MarketGuardConfig(fetch_live_calendar=False),
+        ),
+        state_path=state_file,
+        events_path=events_file,
+    )
+    trader.connect()
+
+    # Simulate M1 firing BUY while macro=SELL and M15=NEUTRAL -> rejected and logged
+    monkeypatch.setattr(trader, "_get_htf_macro_bias", lambda: {"side": "SELL", "h1Bias": "SELL", "h4Bias": "SELL"})
+    monkeypatch.setattr(
+        trader,
+        "_get_m15_consensus",
+        lambda: {"side": "NEUTRAL", "adx": 30.0, "emaBias": "SELL", "stTrend": "BUY", "close": 44000.0, "ema200": 47000.0, "barCloseTs": 0},
+    )
+
+    def fake_eval(slot: Any) -> dict[str, Any] | None:
+        key = f"{slot.timeframe}:{slot.strategy}"
+        if slot.timeframe == "M1":
+            trader.slot_snapshots[key] = {
+                "slot": key,
+                "timeframe": "M1",
+                "strategy": slot.strategy,
+                "barTime": "2026-12-05 18:16",
+                "signal": "BUY",
+                "confidence": 80,
+                "rsi": 48.0,
+                "atr": 60.0,
+                "close": 44000.0,
+                "status": "PENDING",
+                "score": None,
+                "reason": "Candidate signal",
+                "evaluatedAt": "2026-12-05T18:16:00+00:00",
+            }
+            return {
+                "slot": key,
+                "timeframe": "M1",
+                "strategy": slot.strategy,
+                "side": "BUY",
+                "barTime": "2026-12-05 18:16",
+                "atr": 60.0,
+                "slMult": 2.0,
+                "tpMult": 4.0,
+                "rsi": 48.0,
+                "confidence": 80,
+            }
+        trader.slot_snapshots[key] = {
+            "slot": key,
+            "timeframe": slot.timeframe,
+            "strategy": slot.strategy,
+            "barTime": "2026-12-05 18:15",
+            "signal": "HOLD",
+            "confidence": 60,
+            "rsi": 50.0,
+            "atr": 120.0,
+            "close": 44000.0,
+            "status": "HOLD",
+            "score": None,
+            "reason": "No trigger on closed bar",
+            "evaluatedAt": "2026-12-05T18:16:00+00:00",
+        }
+        return None
+
+    monkeypatch.setattr(trader, "_evaluate_slot", fake_eval)
+    st = trader.step(now_utc=datetime(2026, 12, 5, 18, 16, tzinfo=timezone.utc))
+
+    assert len(st["slotSnapshots"]) == 3
+    m1_snap = next(s for s in st["slotSnapshots"] if s["timeframe"] == "M1")
+    assert m1_snap["status"] == "REJECTED"
+    assert "htfMacro=SELL" in m1_snap["reason"]
+    assert "m15Boss=NEUTRAL" in m1_snap["reason"]
+
+    assert len(st["recentDecisions"]) == 1
+    assert st["recentDecisions"][0]["winner"] is None
+
+    lines = [json.loads(line) for line in events_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert any(ev.get("event") == "SIGNAL_DECISION" for ev in lines)
+    assert len(client.orders) == 0

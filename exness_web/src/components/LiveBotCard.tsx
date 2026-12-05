@@ -3,6 +3,7 @@ import {
   ChevronDown,
   ChevronUp,
   History,
+  ListFilter,
   ShieldAlert,
   ShieldCheck,
   ShieldOff,
@@ -70,6 +71,7 @@ function positionStats(pos: LiveBotPosition, currentPrice: number | null) {
 
 export function LiveBotCard({ bot, onToggleGuards, togglingGuards }: LiveBotCardProps) {
   const [showHistory, setShowHistory] = useState(false);
+  const [showDecisions, setShowDecisions] = useState(false);
   const [historyScope, setHistoryScope] = useState<"bot" | "all">("bot");
 
   if (!bot || bot.status === "STOPPED") {
@@ -101,6 +103,8 @@ export function LiveBotCard({ bot, onToggleGuards, togglingGuards }: LiveBotCard
   const botTrades = bot.botTrades ?? [];
   const allTrades = bot.allTrades ?? [];
   const visibleTrades = historyScope === "bot" ? botTrades : allTrades;
+  const slotSnapshots = bot.slotSnapshots ?? [];
+  const recentDecisions = bot.recentDecisions ?? [];
 
   const currentPrice = activePos
     ? activePos.side === "BUY"
@@ -201,6 +205,20 @@ export function LiveBotCard({ bot, onToggleGuards, togglingGuards }: LiveBotCard
                   : "Guards: ON"}
             </Button>
           )}
+          <Button
+            type="button"
+            size="sm"
+            variant={showDecisions ? "default" : "outline"}
+            onClick={() => setShowDecisions((prev) => !prev)}
+          >
+            <ListFilter className="h-3.5 w-3.5" />
+            Decisions ({recentDecisions.length})
+            {showDecisions ? (
+              <ChevronUp className="h-3.5 w-3.5" />
+            ) : (
+              <ChevronDown className="h-3.5 w-3.5" />
+            )}
+          </Button>
           <Button
             type="button"
             size="sm"
@@ -400,11 +418,125 @@ export function LiveBotCard({ bot, onToggleGuards, togglingGuards }: LiveBotCard
           </div>
         )}
 
+        {showDecisions && (
+          <div className="flex flex-col gap-2.5 rounded-lg border border-border bg-background/70 p-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-semibold text-foreground">
+                Live Slot Scanner &amp; Signal Comparisons
+              </span>
+              <span className="font-mono text-[11px] text-muted-foreground">
+                Score = Conf + TF (M15 +20 / M5 +10 / M1 +0) + Engine (CCI +12 / Allig +8 / Stoch
+                +4)
+              </span>
+            </div>
+
+            {slotSnapshots.length > 0 && (
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                {slotSnapshots.map((snap) => (
+                  <div
+                    key={snap.slot}
+                    className="rounded-md border border-border/60 bg-card/70 p-2 font-mono"
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="font-semibold text-foreground">
+                        {snap.timeframe} {SLOT_SHORT_LABELS[snap.strategy] ?? snap.strategy}
+                      </span>
+                      <Badge
+                        variant={
+                          snap.status === "SELECTED"
+                            ? "bull"
+                            : snap.status === "REJECTED"
+                              ? "bear"
+                              : snap.status === "OUTSCORED"
+                                ? "gold"
+                                : "outline"
+                        }
+                      >
+                        {snap.signal === "HOLD" ? snap.status : `${snap.signal} · ${snap.status}`}
+                      </Badge>
+                    </div>
+                    <div className="mt-1 flex flex-wrap gap-x-2 text-[11px] text-muted-foreground">
+                      <span>Bar {snap.barTime.slice(5)}</span>
+                      <span>Conf {snap.confidence}%</span>
+                      {snap.rsi !== null && <span>RSI {snap.rsi}</span>}
+                      {snap.atr !== null && <span>ATR ${snap.atr}</span>}
+                    </div>
+                    <div className="mt-1 font-sans text-[11px] text-muted-foreground">
+                      {snap.reason}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {recentDecisions.length === 0 ? (
+              <div className="py-3 text-center text-xs text-muted-foreground">
+                No BUY/SELL triggers evaluated yet — every closed-bar candidate comparison will
+                appear here.
+              </div>
+            ) : (
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Time (UTC)</TableHead>
+                    <TableHead>Gates</TableHead>
+                    <TableHead>Candidate</TableHead>
+                    <TableHead>Side</TableHead>
+                    <TableHead>Score</TableHead>
+                    <TableHead>Outcome</TableHead>
+                    <TableHead>Reason</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {recentDecisions.flatMap((dec) =>
+                    dec.evaluated.map((cand, idx) => (
+                      <TableRow key={`${dec.ts}-${cand.slot}-${idx}`}>
+                        <TableCell className="font-mono text-muted-foreground">
+                          {dec.ts.slice(11, 19)}
+                        </TableCell>
+                        <TableCell className="font-mono text-[11px] text-muted-foreground">
+                          H4/H1:{dec.htfMacro} · M15:{dec.m15Consensus}
+                        </TableCell>
+                        <TableCell className="font-mono font-semibold">
+                          {cand.timeframe} {SLOT_SHORT_LABELS[cand.strategy] ?? cand.strategy}
+                        </TableCell>
+                        <TableCell>
+                          <Badge variant={cand.side === "BUY" ? "bull" : "bear"}>{cand.side}</Badge>
+                        </TableCell>
+                        <TableCell className="font-mono">
+                          {cand.score}{" "}
+                          <span className="text-[10px] text-muted-foreground">
+                            ({cand.confidence}+{cand.tfWeight}+{cand.engineWeight})
+                          </span>
+                        </TableCell>
+                        <TableCell>
+                          <Badge
+                            variant={
+                              cand.status === "SELECTED"
+                                ? "bull"
+                                : cand.status === "OUTSCORED"
+                                  ? "gold"
+                                  : "bear"
+                            }
+                          >
+                            {cand.status}
+                          </Badge>
+                        </TableCell>
+                        <TableCell className="text-muted-foreground">{cand.reason}</TableCell>
+                      </TableRow>
+                    )),
+                  )}
+                </TableBody>
+              </Table>
+            )}
+          </div>
+        )}
+
         {showHistory && (
           <div className="flex flex-col gap-2 rounded-lg border border-border bg-background/70 p-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-semibold text-foreground">
-                Closed MT5 Trades (Last 14 Days)
+                {isBinance ? "Closed Binance Demo Trades" : "Closed MT5 Trades (Last 14 Days)"}
               </span>
               <div className="flex items-center gap-1 rounded-md border border-border bg-card p-0.5">
                 <Button

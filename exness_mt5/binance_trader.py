@@ -23,6 +23,8 @@ from exness_mt5.live_trader import (
     ENGINE_SCORE_WEIGHT,
     StrategySlot,
     TF_SCORE_WEIGHT,
+    evaluate_signal_candidates,
+    format_decision_log_line,
 )
 from exness_mt5.market_guards import BOT_CONTROLS_FILE, MarketGuardConfig, MarketGuards, write_guards_enabled
 from exness_mt5.signal_strategy import SignalParams, compute_indicators
@@ -336,6 +338,8 @@ class BinanceDemoLiveTrader:
         self.started_at_iso = datetime.now(tz=timezone.utc).isoformat()
         self.started_at_ms = int(time.time() * 1000)
         self.recent_events: list[dict[str, Any]] = []
+        self.recent_decisions: list[dict[str, Any]] = []
+        self.slot_snapshots: dict[str, dict[str, Any]] = {}
         self.active_trade_meta: dict[str, Any] | None = None
         if self.state_path.is_file():
             try:
@@ -346,6 +350,8 @@ class BinanceDemoLiveTrader:
                     self.started_at_ms = int(datetime.fromisoformat(prev_iso).timestamp() * 1000)
                 if isinstance(prev.get("recentEvents"), list):
                     self.recent_events = prev["recentEvents"][-25:]
+                if isinstance(prev.get("recentDecisions"), list):
+                    self.recent_decisions = list(reversed(prev["recentDecisions"]))[-30:]
                 if isinstance(prev.get("activeTradeMeta"), dict):
                     self.active_trade_meta = prev["activeTradeMeta"]
             except Exception:
@@ -510,9 +516,24 @@ class BinanceDemoLiveTrader:
         enr = compute_indicators(df, params)
         last = enr.iloc[-1]
         sig = str(last["signal"])
+        atr = float(last["atr"])
+        self.slot_snapshots[slot_key] = {
+            "slot": slot_key,
+            "timeframe": slot.timeframe,
+            "strategy": slot.strategy,
+            "barTime": str(last["time_str"]),
+            "signal": sig,
+            "confidence": int(last["confidence"]),
+            "rsi": round(float(last["rsi"]), 1),
+            "atr": round(atr, 2),
+            "close": round(float(last["close"]), 2),
+            "status": "HOLD" if sig not in ("BUY", "SELL") else "PENDING",
+            "score": None,
+            "reason": "No trigger on closed bar" if sig not in ("BUY", "SELL") else "Candidate signal",
+            "evaluatedAt": datetime.now(tz=timezone.utc).isoformat(),
+        }
         if sig not in ("BUY", "SELL"):
             return None
-        atr = float(last["atr"])
         if atr <= 0:
             return None
         return {
@@ -535,30 +556,16 @@ class BinanceDemoLiveTrader:
         ltf_in_cooldown: bool,
         htf_macro: dict[str, Any],
     ) -> dict[str, Any] | None:
-        boss_side = str(m15_consensus.get("side", "NEUTRAL"))
-        macro_side = str(htf_macro.get("side", "ANY"))
-        ranked: list[tuple[int, dict[str, Any]]] = []
-        for cand in candidates:
-            conf = int(cand.get("confidence", 0))
-            if conf < self.bot_config.min_confidence:
-                continue
-            tf = str(cand.get("timeframe", ""))
-            side = str(cand.get("side", ""))
-            strat = str(cand.get("strategy", ""))
-            if self.bot_config.require_htf_macro_gate and macro_side != "ANY" and side != macro_side:
-                continue
-            if tf in ("M1", "M5"):
-                if ltf_in_cooldown:
-                    continue
-                if self.bot_config.require_m15_consensus_for_ltf and side != boss_side:
-                    continue
-            score = conf + TF_SCORE_WEIGHT.get(tf, 0) + ENGINE_SCORE_WEIGHT.get(strat, 0)
-            ranked.append((score, cand))
-        if not ranked:
-            return None
-        ranked.sort(key=lambda item: item[0], reverse=True)
-        best_score, best_cand = ranked[0]
-        return {**best_cand, "score": best_score, "m15Consensus": boss_side, "htfMacro": macro_side}
+        best, _ = evaluate_signal_candidates(
+            candidates,
+            min_confidence=self.bot_config.min_confidence,
+            m15_consensus=m15_consensus,
+            ltf_in_cooldown=ltf_in_cooldown,
+            htf_macro=htf_macro,
+            require_htf_macro_gate=self.bot_config.require_htf_macro_gate,
+            require_m15_consensus_for_ltf=self.bot_config.require_m15_consensus_for_ltf,
+        )
+        return best
 
     def _place_entry_and_brackets(self, signal_info: dict[str, Any], tick: dict[str, float]) -> dict[str, Any]:
         sym = self.bot_config.symbol
@@ -875,7 +882,27 @@ class BinanceDemoLiveTrader:
                 sig = self._evaluate_slot(slot)
                 if sig is not None:
                     candidates.append(sig)
-            best = self._select_best_signal(candidates, m15_consensus, ltf_in_cooldown, htf_macro)
+            best, decision = evaluate_signal_candidates(
+                candidates,
+                min_confidence=self.bot_config.min_confidence,
+                m15_consensus=m15_consensus,
+                ltf_in_cooldown=ltf_in_cooldown,
+                htf_macro=htf_macro,
+                require_htf_macro_gate=self.bot_config.require_htf_macro_gate,
+                require_m15_consensus_for_ltf=self.bot_config.require_m15_consensus_for_ltf,
+            )
+            if decision is not None:
+                rec = {"ts": datetime.now(tz=timezone.utc).isoformat(), **decision}
+                self.recent_decisions.append(rec)
+                self.recent_decisions = self.recent_decisions[-30:]
+                self._log_event(decision)
+                for row in decision["evaluated"]:
+                    snap = self.slot_snapshots.get(row["slot"])
+                    if snap is not None:
+                        snap["status"] = row["status"]
+                        snap["score"] = row["score"]
+                        snap["reason"] = row["reason"]
+                print(format_decision_log_line(decision), flush=True)
             if best is not None:
                 self._place_entry_and_brackets(best, tick)
                 pos = self.client.get_position(sym)
@@ -883,11 +910,47 @@ class BinanceDemoLiveTrader:
                 total_pnl_usd = realized_usd + floating_usd
                 allocated_equity = budget + total_pnl_usd
         else:
-            # Advance bar trackers without trading while open/paused
+            # Advance bar trackers without trading while open/paused, and record why entry was skipped
+            skip_status = (
+                "SKIPPED_HALTED"
+                if self.halted_reason is not None
+                else ("SKIPPED_OPEN" if pos is not None else "SKIPPED_PAUSED")
+            )
+            skip_reason = (
+                self.halted_reason
+                if self.halted_reason is not None
+                else (
+                    "Position already open"
+                    if pos is not None
+                    else (
+                        "Weekend pause"
+                        if weekend_paused
+                        else f"Guard blocked: {guard_status.get('reason') or 'active'}"
+                    )
+                )
+            )
             for slot in self.bot_config.slots:
                 df = self._get_klines_cached(slot.timeframe, limit=10, ttl_sec=10.0)
                 if not df.empty:
-                    self.last_bar_time[f"{slot.timeframe}:{slot.strategy}"] = int(df["time"].iloc[-1])
+                    slot_key = f"{slot.timeframe}:{slot.strategy}"
+                    latest_ts = int(df["time"].iloc[-1])
+                    if self.last_bar_time.get(slot_key) != latest_ts:
+                        self.last_bar_time[slot_key] = latest_ts
+                        self.slot_snapshots[slot_key] = {
+                            "slot": slot_key,
+                            "timeframe": slot.timeframe,
+                            "strategy": slot.strategy,
+                            "barTime": str(df["time_str"].iloc[-1]),
+                            "signal": "HOLD",
+                            "confidence": 0,
+                            "rsi": None,
+                            "atr": None,
+                            "close": round(float(df["close"].iloc[-1]), 2),
+                            "status": skip_status,
+                            "score": None,
+                            "reason": skip_reason,
+                            "evaluatedAt": datetime.now(tz=timezone.utc).isoformat(),
+                        }
 
         open_pos_list: list[dict[str, Any]] = []
         if pos is not None:
@@ -966,6 +1029,12 @@ class BinanceDemoLiveTrader:
                 "ltfCooldownUntilUtc": ltf_cooldown_until.isoformat() if ltf_cooldown_until is not None else None,
             },
             "slots": [asdict(s) for s in self.bot_config.slots],
+            "slotSnapshots": [
+                self.slot_snapshots[f"{s.timeframe}:{s.strategy}"]
+                for s in self.bot_config.slots
+                if f"{s.timeframe}:{s.strategy}" in self.slot_snapshots
+            ],
+            "recentDecisions": list(reversed(self.recent_decisions[-20:])),
             "activeTradeMeta": self.active_trade_meta,
             "openPositions": open_pos_list,
             "closedDeals": closed_rows[:20],

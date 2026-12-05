@@ -244,6 +244,65 @@ export interface LiveBotSelectorStatus {
   ltfCooldownUntilUtc: string | null;
 }
 
+export interface LiveBotSlotSnapshot {
+  slot: string;
+  timeframe: string;
+  strategy: string;
+  barTime: string;
+  signal: "BUY" | "SELL" | "HOLD";
+  confidence: number;
+  rsi: number | null;
+  atr: number | null;
+  close: number;
+  status:
+    | "HOLD"
+    | "PENDING"
+    | "SELECTED"
+    | "OUTSCORED"
+    | "REJECTED"
+    | "SKIPPED_OPEN"
+    | "SKIPPED_PAUSED"
+    | "SKIPPED_HALTED";
+  score: number | null;
+  reason: string;
+  evaluatedAt: string;
+}
+
+export interface LiveBotEvaluatedCandidate {
+  slot: string;
+  timeframe: string;
+  strategy: string;
+  side: "BUY" | "SELL";
+  barTime: string;
+  confidence: number;
+  tfWeight: number;
+  engineWeight: number;
+  score: number;
+  rsi: number | null;
+  atr: number | null;
+  status: "SELECTED" | "OUTSCORED" | "REJECTED";
+  reason: string;
+}
+
+export interface LiveBotDecision {
+  ts: string;
+  event: string;
+  m15Consensus: string;
+  htfMacro: string;
+  ltfCooldown: boolean;
+  candidatesCount: number;
+  eligibleCount: number;
+  winner: {
+    slot: string;
+    timeframe: string;
+    strategy: string;
+    side: "BUY" | "SELL";
+    score: number;
+    confidence: number;
+  } | null;
+  evaluated: LiveBotEvaluatedCandidate[];
+}
+
 export interface LiveBotStatus {
   venue?: string;
   status: "RUNNING" | "HALTED" | "STOPPED";
@@ -259,6 +318,8 @@ export interface LiveBotStatus {
   guardStatus?: LiveBotGuardStatus;
   selectorStatus?: LiveBotSelectorStatus;
   slots?: LiveBotSlot[];
+  slotSnapshots?: LiveBotSlotSnapshot[];
+  recentDecisions?: LiveBotDecision[];
   allocatedEquityUsd?: number;
   realizedPnlUsd?: number;
   realizedPnlPct?: number;
