@@ -61,6 +61,162 @@ ENGINE_SCORE_WEIGHT: dict[str, int] = {
 }
 
 
+def evaluate_signal_candidates(
+    candidates: list[dict[str, Any]],
+    *,
+    min_confidence: int,
+    m15_consensus: dict[str, Any],
+    ltf_in_cooldown: bool,
+    htf_macro: dict[str, Any] | None,
+    require_htf_macro_gate: bool,
+    require_m15_consensus_for_ltf: bool,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Compare all closed-bar candidates, record exact pass/reject/score reasons, and pick the best."""
+    if not candidates:
+        return None, None
+
+    boss_side = str(m15_consensus.get("side", "NEUTRAL"))
+    macro_side = str(htf_macro.get("side", "ANY")) if htf_macro is not None else "ANY"
+
+    eligible: list[tuple[int, int, int, int, int, dict[str, Any]]] = []
+    reject_map: dict[int, list[str]] = {}
+    meta_rows: list[dict[str, Any]] = []
+
+    for idx, cand in enumerate(candidates):
+        tf = str(cand.get("timeframe", ""))
+        strat = str(cand.get("strategy", ""))
+        side = str(cand.get("side", ""))
+        slot_key = str(cand.get("slot") or f"{tf}:{strat}")
+        conf = int(cand.get("confidence", 0))
+        tf_w = TF_SCORE_WEIGHT.get(tf, 0)
+        eng_w = ENGINE_SCORE_WEIGHT.get(strat, 0)
+        score = conf + tf_w + eng_w
+
+        rejects: list[str] = []
+        if conf < min_confidence:
+            rejects.append(f"conf {conf} < {min_confidence}")
+        if require_htf_macro_gate and macro_side != "ANY" and side != macro_side:
+            rejects.append(f"htfMacro={macro_side} (need {side})")
+        if tf in ("M1", "M5"):
+            if ltf_in_cooldown:
+                rejects.append("ltf 90m cooldown")
+            if require_m15_consensus_for_ltf and side != boss_side:
+                rejects.append(f"m15Boss={boss_side} (need {side})")
+
+        meta_rows.append(
+            {
+                "idx": idx,
+                "slot": slot_key,
+                "timeframe": tf,
+                "strategy": strat,
+                "side": side,
+                "barTime": str(cand.get("barTime", "")),
+                "confidence": conf,
+                "tfWeight": tf_w,
+                "engineWeight": eng_w,
+                "score": score,
+                "rsi": cand.get("rsi"),
+                "atr": round(float(cand["atr"]), 2) if cand.get("atr") is not None else None,
+            }
+        )
+        if rejects:
+            reject_map[idx] = rejects
+        else:
+            eligible.append((score, tf_w, eng_w, conf, idx, cand))
+
+    eligible.sort(key=lambda item: (item[0], item[1], item[2], item[3]), reverse=True)
+    winner_tuple = eligible[0] if eligible else None
+    winner_idx = winner_tuple[4] if winner_tuple is not None else -1
+    winner_score = winner_tuple[0] if winner_tuple is not None else 0
+    winner_cand = winner_tuple[5] if winner_tuple is not None else None
+    winner_slot = (
+        str(winner_cand.get("slot") or f"{winner_cand.get('timeframe', '')}:{winner_cand.get('strategy', '')}")
+        if winner_cand is not None
+        else None
+    )
+
+    evaluated: list[dict[str, Any]] = []
+    status_order = {"SELECTED": 0, "OUTSCORED": 1, "REJECTED": 2}
+    for row in meta_rows:
+        idx = int(row["idx"])
+        if idx == winner_idx:
+            status = "SELECTED"
+            reason = f"Selected ({row['confidence']}+{row['tfWeight']}+{row['engineWeight']}={row['score']})"
+        elif idx in reject_map:
+            status = "REJECTED"
+            reason = "; ".join(reject_map[idx])
+        else:
+            status = "OUTSCORED"
+            reason = f"Outscored by {winner_slot} ({winner_score} vs {row['score']})"
+        evaluated.append(
+            {
+                "slot": row["slot"],
+                "timeframe": row["timeframe"],
+                "strategy": row["strategy"],
+                "side": row["side"],
+                "barTime": row["barTime"],
+                "confidence": row["confidence"],
+                "tfWeight": row["tfWeight"],
+                "engineWeight": row["engineWeight"],
+                "score": row["score"],
+                "rsi": row["rsi"],
+                "atr": row["atr"],
+                "status": status,
+                "reason": reason,
+            }
+        )
+    evaluated.sort(key=lambda r: (status_order[r["status"]], -int(r["score"])))
+
+    decision = {
+        "event": "SIGNAL_DECISION",
+        "m15Consensus": boss_side,
+        "htfMacro": macro_side,
+        "ltfCooldown": ltf_in_cooldown,
+        "candidatesCount": len(candidates),
+        "eligibleCount": len(eligible),
+        "winner": (
+            {
+                "slot": winner_slot,
+                "timeframe": str(winner_cand.get("timeframe", "")),
+                "strategy": str(winner_cand.get("strategy", "")),
+                "side": str(winner_cand.get("side", "")),
+                "score": winner_score,
+                "confidence": int(winner_cand.get("confidence", 0)),
+            }
+            if winner_cand is not None
+            else None
+        ),
+        "evaluated": evaluated,
+    }
+
+    if winner_cand is None:
+        return None, decision
+
+    selected = {
+        **winner_cand,
+        "score": winner_score,
+        "candidatesCount": len(candidates),
+        "m15Consensus": boss_side,
+        "htfMacro": macro_side,
+    }
+    return selected, decision
+
+
+def format_decision_log_line(decision: dict[str, Any]) -> str:
+    """Format a compact 1-line console summary of how candidate signals were compared."""
+    win = decision.get("winner")
+    win_str = f"{win['slot']} {win['side']} (score={win['score']})" if isinstance(win, dict) else "NONE"
+    parts = [
+        f"{r['slot']} {r['side']} {r['confidence']}+{r['tfWeight']}+{r['engineWeight']}={r['score']} [{r['status']}: {r['reason']}]"
+        for r in decision.get("evaluated", [])
+    ]
+    return (
+        f"[SIGNAL_DECISION] winner={win_str} | "
+        f"H4/H1={decision.get('htfMacro')} M15={decision.get('m15Consensus')} | "
+        + " ; ".join(parts)
+    )
+
+
 DEFAULT_BTC_SLOTS: tuple[StrategySlot, ...] = (
     StrategySlot(timeframe="M15", strategy="cci_hook", sl_atr_mult=2.0, tp_atr_mult=4.0),
     StrategySlot(timeframe="M5", strategy="alligator_aroon_adx", sl_atr_mult=2.0, tp_atr_mult=4.0),
@@ -127,6 +283,8 @@ class DemoLiveTrader:
         self.started_at_ts = int(time.time())
         self.started_at_iso = datetime.now(tz=timezone.utc).isoformat()
         self.recent_events: list[dict[str, Any]] = []
+        self.recent_decisions: list[dict[str, Any]] = []
+        self.slot_snapshots: dict[str, dict[str, Any]] = {}
         # Resume previous session start time & recent events if state file exists
         if self.state_path.is_file():
             try:
@@ -138,6 +296,9 @@ class DemoLiveTrader:
                 prev_events = prev.get("recentEvents")
                 if isinstance(prev_events, list):
                     self.recent_events = prev_events[-20:]
+                prev_decisions = prev.get("recentDecisions")
+                if isinstance(prev_decisions, list):
+                    self.recent_decisions = list(reversed(prev_decisions))[-30:]
             except Exception:
                 pass
         self.last_bar_time: dict[str, int] = {}
@@ -296,10 +457,25 @@ class DemoLiveTrader:
         enr = compute_indicators(df, params)
         last = enr.iloc[-1]
         sig = str(last["signal"])
+        atr = float(last["atr"])
+        self.slot_snapshots[slot_key] = {
+            "slot": slot_key,
+            "timeframe": slot.timeframe,
+            "strategy": slot.strategy,
+            "barTime": str(last["time_str"]),
+            "signal": sig,
+            "confidence": int(last["confidence"]),
+            "rsi": round(float(last["rsi"]), 1),
+            "atr": round(atr, 2),
+            "close": round(float(last["close"]), 2),
+            "status": "HOLD" if sig not in ("BUY", "SELL") else "PENDING",
+            "score": None,
+            "reason": "No trigger on closed bar" if sig not in ("BUY", "SELL") else "Candidate signal",
+            "evaluatedAt": datetime.now(tz=timezone.utc).isoformat(),
+        }
         if sig not in ("BUY", "SELL"):
             return None
 
-        atr = float(last["atr"])
         if atr <= 0:
             return None
 
@@ -612,37 +788,16 @@ class DemoLiveTrader:
         htf_macro: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         """Policy D + Row 7 selector: HTF macro gate, conf>=70, M15 consensus + cooldown on M1/M5, rank by score."""
-        boss_side = str(m15_consensus.get("side", "NEUTRAL"))
-        macro_side = str(htf_macro.get("side", "ANY")) if htf_macro is not None else "ANY"
-        ranked: list[tuple[int, dict[str, Any]]] = []
-        for cand in candidates:
-            conf = int(cand.get("confidence", 0))
-            if conf < self.bot_config.min_confidence:
-                continue
-            tf = str(cand.get("timeframe", ""))
-            side = str(cand.get("side", ""))
-            strat = str(cand.get("strategy", ""))
-            if self.bot_config.require_htf_macro_gate and macro_side != "ANY" and side != macro_side:
-                continue
-            if tf in ("M1", "M5"):
-                if ltf_in_cooldown:
-                    continue
-                if self.bot_config.require_m15_consensus_for_ltf and side != boss_side:
-                    continue
-            score = conf + TF_SCORE_WEIGHT.get(tf, 0) + ENGINE_SCORE_WEIGHT.get(strat, 0)
-            ranked.append((score, cand))
-
-        if not ranked:
-            return None
-        ranked.sort(key=lambda item: item[0], reverse=True)
-        best_score, best_cand = ranked[0]
-        return {
-            **best_cand,
-            "score": best_score,
-            "candidatesCount": len(candidates),
-            "m15Consensus": boss_side,
-            "htfMacro": macro_side,
-        }
+        best, _ = evaluate_signal_candidates(
+            candidates,
+            min_confidence=self.bot_config.min_confidence,
+            m15_consensus=m15_consensus,
+            ltf_in_cooldown=ltf_in_cooldown,
+            htf_macro=htf_macro,
+            require_htf_macro_gate=self.bot_config.require_htf_macro_gate,
+            require_m15_consensus_for_ltf=self.bot_config.require_m15_consensus_for_ltf,
+        )
+        return best
 
     def step(self, now_utc: datetime | None = None) -> dict[str, Any]:
         """Run one poll cycle: sync MT5 state, enforce $100 drawdown, day-trade & macro/shock guards."""
@@ -722,7 +877,27 @@ class DemoLiveTrader:
                 sig = self._evaluate_slot(slot)
                 if sig is not None:
                     candidates.append(sig)
-            best_sig = self._select_best_signal(candidates, m15_consensus, ltf_in_cooldown, htf_macro=htf_macro)
+            best_sig, decision = evaluate_signal_candidates(
+                candidates,
+                min_confidence=self.bot_config.min_confidence,
+                m15_consensus=m15_consensus,
+                ltf_in_cooldown=ltf_in_cooldown,
+                htf_macro=htf_macro,
+                require_htf_macro_gate=self.bot_config.require_htf_macro_gate,
+                require_m15_consensus_for_ltf=self.bot_config.require_m15_consensus_for_ltf,
+            )
+            if decision is not None:
+                rec = {"ts": datetime.now(tz=timezone.utc).isoformat(), **decision}
+                self.recent_decisions.append(rec)
+                self.recent_decisions = self.recent_decisions[-30:]
+                self._log_event(decision)
+                for row in decision["evaluated"]:
+                    snap = self.slot_snapshots.get(row["slot"])
+                    if snap is not None:
+                        snap["status"] = row["status"]
+                        snap["score"] = row["score"]
+                        snap["reason"] = row["reason"]
+                print(format_decision_log_line(decision), flush=True)
             if best_sig is not None:
                 self._place_demo_order(best_sig)
                 positions = self._get_bot_positions()
@@ -807,6 +982,12 @@ class DemoLiveTrader:
                 "ltfCooldownUntilUtc": ltf_cooldown_until.isoformat() if ltf_cooldown_until is not None else None,
             },
             "slots": [asdict(s) for s in self.bot_config.slots],
+            "slotSnapshots": [
+                self.slot_snapshots[f"{s.timeframe}:{s.strategy}"]
+                for s in self.bot_config.slots
+                if f"{s.timeframe}:{s.strategy}" in self.slot_snapshots
+            ],
+            "recentDecisions": list(reversed(self.recent_decisions[-20:])),
             "openPositions": open_pos_list,
             "closedDeals": closed_deals[-20:],
             "recentEvents": self.recent_events[-15:],
