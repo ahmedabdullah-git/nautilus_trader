@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { useState } from "react";
 import { GoldTimeframeMatrix } from "@/components/GoldTimeframeMatrix";
+import { LiveBotCard } from "@/components/LiveBotCard";
 import { LiveChart } from "@/components/LiveChart";
 import { SignalsTable } from "@/components/SignalsTable";
 import { DEFAULT_STRATEGY_PARAMS, StrategyForm } from "@/components/StrategyForm";
@@ -18,6 +19,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import {
+  fetchBotStatus,
   fetchMarketChart,
   fetchMarketOverview,
   SUPPORTED_PAIRS,
@@ -28,9 +30,12 @@ import type { StrategyFormValues } from "@/types";
 const TIMEFRAMES = ["M1", "M5", "M15", "M30", "H1", "H4"];
 
 export function App() {
-  const [symbol, setSymbol] = useState<SupportedSymbol>("XAUUSDm");
-  const [timeframe, setTimeframe] = useState("M15");
-  const [params, setParams] = useState<StrategyFormValues>(DEFAULT_STRATEGY_PARAMS);
+  const [symbol, setSymbol] = useState<SupportedSymbol>("BTCUSDm");
+  const [timeframe, setTimeframe] = useState("M5");
+  const [params, setParams] = useState<StrategyFormValues>({
+    ...DEFAULT_STRATEGY_PARAMS,
+    strategy: "ichimoku_tenkan",
+  });
   const [showStructure, setShowStructure] = useState(true);
   const [livePolling, setLivePolling] = useState(true);
 
@@ -47,6 +52,13 @@ export function App() {
     queryKey: ["market-overview", symbol, params],
     queryFn: () => fetchMarketOverview(symbol, params),
     refetchInterval: livePolling ? 6000 : false,
+    placeholderData: keepPreviousData,
+  });
+
+  const botQuery = useQuery({
+    queryKey: ["live-bot-status"],
+    queryFn: fetchBotStatus,
+    refetchInterval: livePolling ? 3000 : false,
     placeholderData: keepPreviousData,
   });
 
@@ -161,6 +173,8 @@ export function App() {
         />
 
         <div className="flex min-w-0 flex-col gap-3">
+          <LiveBotCard bot={botQuery.data ?? null} />
+
           <StrategyForm values={params} onApply={setParams} />
 
           {chartQuery.isError && (

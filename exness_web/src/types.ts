@@ -146,3 +146,46 @@ export interface StrategyFormValues {
   supertrendMult: number;
   bars: number;
 }
+
+export interface LiveBotPosition {
+  ticket: number;
+  symbol: string;
+  side: "BUY" | "SELL";
+  volume: number;
+  priceOpen: number;
+  sl: number;
+  tp: number;
+  profitUsd: number;
+  comment: string;
+}
+
+export interface LiveBotDeal {
+  deal: number;
+  order: number;
+  symbol: string;
+  price: number;
+  volume: number;
+  profitUsd: number;
+  comment: string;
+  time: string;
+}
+
+export interface LiveBotStatus {
+  status: "RUNNING" | "HALTED" | "STOPPED";
+  haltedReason?: string | null;
+  symbol?: string;
+  budgetUsd?: number;
+  maxDrawdownUsd?: number;
+  lotSize?: number;
+  allocatedEquityUsd?: number;
+  realizedPnlUsd?: number;
+  floatingPnlUsd?: number;
+  totalPnlUsd?: number;
+  closedTrades?: number;
+  wins?: number;
+  losses?: number;
+  winRatePct?: number;
+  updatedAt?: string;
+  openPositions?: LiveBotPosition[];
+  closedDeals?: LiveBotDeal[];
+}

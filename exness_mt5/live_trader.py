@@ -1,0 +1,409 @@
+"""Demo-only live multi-timeframe BTCUSDm trader with strict $100 allocation cap."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+
+from exness_mt5.config import ExnessMT5Config
+from exness_mt5.signal_strategy import (
+    MT5_TIMEFRAMES,
+    SignalParams,
+    compute_indicators,
+)
+
+
+BOT_MAGIC_NUMBER = 20260002
+STATE_FILE = Path("logs") / "btc_live_bot.json"
+EVENTS_FILE = Path("logs") / "btc_live_trades.jsonl"
+
+
+@dataclass(frozen=True)
+class StrategySlot:
+    """A single timeframe + strategy pairing evaluated on each closed candle."""
+
+    timeframe: str
+    strategy: str
+    sl_atr_mult: float = 2.0
+    tp_atr_mult: float = 1.5
+    bars: int = 260
+
+
+DEFAULT_BTC_SLOTS: tuple[StrategySlot, ...] = (
+    StrategySlot(timeframe="M15", strategy="vwap_pullback", sl_atr_mult=2.0, tp_atr_mult=1.5),
+    StrategySlot(timeframe="M5", strategy="ichimoku_tenkan", sl_atr_mult=2.0, tp_atr_mult=1.5),
+    StrategySlot(timeframe="M1", strategy="ichimoku_tenkan", sl_atr_mult=2.0, tp_atr_mult=1.5),
+)
+
+
+@dataclass(frozen=True)
+class LiveBotConfig:
+    """Risk and execution bounds for the live Demo BTC tester."""
+
+    symbol: str = "BTCUSDm"
+    budget_usd: float = 100.0
+    max_drawdown_usd: float = 25.0
+    lot_size: float = 0.01
+    max_open_positions: int = 1
+    magic_number: int = BOT_MAGIC_NUMBER
+    poll_seconds: float = 5.0
+    deviation: int = 50
+    slots: tuple[StrategySlot, ...] = DEFAULT_BTC_SLOTS
+
+
+class DemoLiveTrader:
+    """Watches closed MT5 candles, executes Demo-only trades, and tracks real MT5 PnL."""
+
+    def __init__(
+        self,
+        mt5_config: ExnessMT5Config,
+        bot_config: LiveBotConfig | None = None,
+        mt5_module: Any | None = None,
+        state_path: Path | None = None,
+        events_path: Path | None = None,
+    ) -> None:
+        self.mt5_config = mt5_config
+        self.bot_config = bot_config if bot_config is not None else LiveBotConfig()
+        self._mt5 = mt5_module
+        self.state_path = state_path if state_path is not None else STATE_FILE
+        self.events_path = events_path if events_path is not None else EVENTS_FILE
+        self.started_at_ts = int(time.time())
+        self.started_at_iso = datetime.now(tz=timezone.utc).isoformat()
+        self.last_bar_time: dict[str, int] = {}
+        self.halted_reason: str | None = None
+        self.recent_events: list[dict[str, Any]] = []
+        self._connected = False
+
+    @property
+    def mt5(self) -> Any:
+        if self._mt5 is None:
+            import MetaTrader5 as mt5  # type: ignore[import-not-found]
+
+            self._mt5 = mt5
+        return self._mt5
+
+    def connect(self) -> None:
+        kwargs: dict[str, Any] = {}
+        if self.mt5_config.mt5_path:
+            kwargs["path"] = self.mt5_config.mt5_path
+        if (
+            self.mt5_config.login is not None
+            and self.mt5_config.password is not None
+            and self.mt5_config.server is not None
+        ):
+            kwargs["login"] = self.mt5_config.login
+            kwargs["password"] = self.mt5_config.password
+            kwargs["server"] = self.mt5_config.server
+
+        if not self.mt5.initialize(**kwargs):
+            raise RuntimeError(f"MT5 initialize failed: {self.mt5.last_error()}")
+
+        acct = self.mt5.account_info()
+        if acct is None:
+            raise RuntimeError(f"MT5 account_info failed: {self.mt5.last_error()}")
+        if int(getattr(acct, "trade_mode", -1)) != 0:
+            self.mt5.shutdown()
+            raise RuntimeError("SAFETY BLOCK: DemoLiveTrader only allows DEMO accounts (trade_mode=0).")
+
+        self.mt5.symbol_select(self.bot_config.symbol, True)
+        self._connected = True
+
+    def disconnect(self) -> None:
+        if self._connected:
+            self.mt5.shutdown()
+            self._connected = False
+
+    def _log_event(self, event: dict[str, Any]) -> None:
+        record = {"ts": datetime.now(tz=timezone.utc).isoformat(), **event}
+        self.recent_events.append(record)
+        self.recent_events = self.recent_events[-30:]
+        self.events_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.events_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record) + "\n")
+
+    def _get_bot_positions(self) -> list[Any]:
+        raw = self.mt5.positions_get(symbol=self.bot_config.symbol) or ()
+        return [p for p in raw if int(getattr(p, "magic", 0)) == self.bot_config.magic_number]
+
+    def _get_closed_deals(self) -> list[dict[str, Any]]:
+        deals = self.mt5.history_deals_get(self.started_at_ts - 60, int(time.time()) + 3600) or ()
+        closed: list[dict[str, Any]] = []
+        deal_entry_out = getattr(self.mt5, "DEAL_ENTRY_OUT", 1)
+        for d in deals:
+            if int(getattr(d, "magic", 0)) != self.bot_config.magic_number:
+                continue
+            if int(getattr(d, "entry", -1)) != deal_entry_out:
+                continue
+            profit = float(getattr(d, "profit", 0.0)) + float(getattr(d, "swap", 0.0)) + float(getattr(d, "commission", 0.0))
+            closed.append(
+                {
+                    "deal": int(d.ticket),
+                    "order": int(d.order),
+                    "symbol": str(d.symbol),
+                    "price": float(d.price),
+                    "volume": float(d.volume),
+                    "profitUsd": round(profit, 4),
+                    "comment": str(getattr(d, "comment", "")),
+                    "time": datetime.fromtimestamp(int(d.time), tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+                }
+            )
+        return closed
+
+    def _evaluate_slot(self, slot: StrategySlot) -> dict[str, Any] | None:
+        mt5_tf = getattr(self.mt5, MT5_TIMEFRAMES[slot.timeframe])
+        rates = self.mt5.copy_rates_from_pos(self.bot_config.symbol, mt5_tf, 1, slot.bars)
+        if rates is None or len(rates) < 85:
+            return None
+
+        latest_bar_ts = int(rates[-1]["time"])
+        slot_key = f"{slot.timeframe}:{slot.strategy}"
+        if self.last_bar_time.get(slot_key) == latest_bar_ts:
+            return None
+
+        self.last_bar_time[slot_key] = latest_bar_ts
+
+        df = pd.DataFrame(rates)
+        df["time_str"] = [
+            datetime.fromtimestamp(int(t), tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
+            for t in df["time"]
+        ]
+        params = SignalParams(
+            strategy=slot.strategy,
+            sl_atr_mult=slot.sl_atr_mult,
+            tp1_atr_mult=slot.tp_atr_mult,
+        )
+        enr = compute_indicators(df, params)
+        last = enr.iloc[-1]
+        sig = str(last["signal"])
+        if sig not in ("BUY", "SELL"):
+            return None
+
+        atr = float(last["atr"])
+        if atr <= 0:
+            return None
+
+        return {
+            "slot": slot_key,
+            "timeframe": slot.timeframe,
+            "strategy": slot.strategy,
+            "side": sig,
+            "barTime": str(last["time_str"]),
+            "atr": atr,
+            "slMult": slot.sl_atr_mult,
+            "tpMult": slot.tp_atr_mult,
+            "rsi": round(float(last["rsi"]), 1),
+            "confidence": int(last["confidence"]),
+        }
+
+    def _place_demo_order(self, signal_info: dict[str, Any]) -> dict[str, Any]:
+        sym = self.bot_config.symbol
+        info = self.mt5.symbol_info(sym)
+        tick = self.mt5.symbol_info_tick(sym)
+        if info is None or tick is None:
+            raise RuntimeError(f"Missing symbol info/tick for {sym}")
+
+        digits = int(getattr(info, "digits", 2))
+        side = signal_info["side"]
+        atr = float(signal_info["atr"])
+        if side == "BUY":
+            order_type = self.mt5.ORDER_TYPE_BUY
+            entry = float(tick.ask)
+            sl = round(entry - float(signal_info["slMult"]) * atr, digits)
+            tp = round(entry + float(signal_info["tpMult"]) * atr, digits)
+        else:
+            order_type = self.mt5.ORDER_TYPE_SELL
+            entry = float(tick.bid)
+            sl = round(entry + float(signal_info["slMult"]) * atr, digits)
+            tp = round(entry - float(signal_info["tpMult"]) * atr, digits)
+
+        comment = f"nt-{signal_info['timeframe']}-{signal_info['strategy'][:8]}"
+        req = {
+            "action": self.mt5.TRADE_ACTION_DEAL,
+            "symbol": sym,
+            "volume": float(self.bot_config.lot_size),
+            "type": order_type,
+            "price": entry,
+            "sl": sl,
+            "tp": tp,
+            "deviation": self.bot_config.deviation,
+            "magic": self.bot_config.magic_number,
+            "comment": comment,
+            "type_time": self.mt5.ORDER_TIME_GTC,
+            "type_filling": self.mt5.ORDER_FILLING_IOC,
+        }
+        res = self.mt5.order_send(req)
+        if res is None:
+            raise RuntimeError(f"order_send returned None: {self.mt5.last_error()}")
+
+        payload = {
+            "event": "ORDER_FILLED" if res.retcode == self.mt5.TRADE_RETCODE_DONE else "ORDER_REJECTED",
+            "retcode": int(res.retcode),
+            "comment": str(getattr(res, "comment", "")),
+            "order": int(getattr(res, "order", 0)),
+            "deal": int(getattr(res, "deal", 0)),
+            "price": float(getattr(res, "price", entry)),
+            "sl": sl,
+            "tp": tp,
+            "volume": float(self.bot_config.lot_size),
+            **signal_info,
+        }
+        self._log_event(payload)
+        return payload
+
+    def step(self) -> dict[str, Any]:
+        """Run one poll cycle: sync MT5 state, enforce $100 drawdown cap, evaluate new closed bars."""
+        positions = self._get_bot_positions()
+        closed_deals = self._get_closed_deals()
+
+        realized_usd = sum(d["profitUsd"] for d in closed_deals)
+        floating_usd = sum(float(getattr(p, "profit", 0.0)) for p in positions)
+        total_pnl_usd = realized_usd + floating_usd
+        allocated_equity = self.bot_config.budget_usd + total_pnl_usd
+
+        wins = sum(1 for d in closed_deals if d["profitUsd"] > 0)
+        losses = sum(1 for d in closed_deals if d["profitUsd"] <= 0)
+        win_rate_pct = (wins / len(closed_deals) * 100.0) if closed_deals else 0.0
+
+        # Hard risk kill-switch on allocated $100 budget
+        if self.halted_reason is None and total_pnl_usd <= -self.bot_config.max_drawdown_usd:
+            self.halted_reason = (
+                f"Max drawdown reached (${total_pnl_usd:.2f} <= -${self.bot_config.max_drawdown_usd:.2f})"
+            )
+            self._log_event({"event": "HALTED", "reason": self.halted_reason})
+
+        # Evaluate slots in priority order when flat and not halted
+        if self.halted_reason is None and len(positions) < self.bot_config.max_open_positions:
+            for slot in self.bot_config.slots:
+                sig = self._evaluate_slot(slot)
+                if sig is not None:
+                    self._place_demo_order(sig)
+                    positions = self._get_bot_positions()
+                    break
+        else:
+            # Advance bar trackers without trading while already in a position
+            for slot in self.bot_config.slots:
+                mt5_tf = getattr(self.mt5, MT5_TIMEFRAMES[slot.timeframe])
+                rates = self.mt5.copy_rates_from_pos(self.bot_config.symbol, mt5_tf, 1, 2)
+                if rates is not None and len(rates) > 0:
+                    self.last_bar_time[f"{slot.timeframe}:{slot.strategy}"] = int(rates[-1]["time"])
+
+        tick = self.mt5.symbol_info_tick(self.bot_config.symbol)
+        open_pos_list = [
+            {
+                "ticket": int(p.ticket),
+                "symbol": str(p.symbol),
+                "side": "BUY" if int(p.type) == getattr(self.mt5, "POSITION_TYPE_BUY", 0) else "SELL",
+                "volume": float(p.volume),
+                "priceOpen": float(p.price_open),
+                "sl": float(getattr(p, "sl", 0.0)),
+                "tp": float(getattr(p, "tp", 0.0)),
+                "profitUsd": round(float(getattr(p, "profit", 0.0)), 4),
+                "comment": str(getattr(p, "comment", "")),
+            }
+            for p in positions
+        ]
+
+        state = {
+            "status": "HALTED" if self.halted_reason else "RUNNING",
+            "haltedReason": self.halted_reason,
+            "symbol": self.bot_config.symbol,
+            "demoOnly": True,
+            "magicNumber": self.bot_config.magic_number,
+            "startedAt": self.started_at_iso,
+            "updatedAt": datetime.now(tz=timezone.utc).isoformat(),
+            "budgetUsd": self.bot_config.budget_usd,
+            "maxDrawdownUsd": self.bot_config.max_drawdown_usd,
+            "lotSize": self.bot_config.lot_size,
+            "allocatedEquityUsd": round(allocated_equity, 2),
+            "realizedPnlUsd": round(realized_usd, 4),
+            "floatingPnlUsd": round(floating_usd, 4),
+            "totalPnlUsd": round(total_pnl_usd, 4),
+            "closedTrades": len(closed_deals),
+            "wins": wins,
+            "losses": losses,
+            "winRatePct": round(win_rate_pct, 1),
+            "bid": float(tick.bid) if tick is not None else None,
+            "ask": float(tick.ask) if tick is not None else None,
+            "slots": [asdict(s) for s in self.bot_config.slots],
+            "openPositions": open_pos_list,
+            "closedDeals": closed_deals[-20:],
+            "recentEvents": self.recent_events[-15:],
+        }
+
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        self.state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        return state
+
+    def run_forever(self) -> None:
+        self.connect()
+        self._log_event(
+            {
+                "event": "BOT_STARTED",
+                "symbol": self.bot_config.symbol,
+                "budgetUsd": self.bot_config.budget_usd,
+                "lotSize": self.bot_config.lot_size,
+                "slots": [f"{s.timeframe}:{s.strategy}" for s in self.bot_config.slots],
+            }
+        )
+        print(
+            f"[DemoLiveTrader] Started on {self.bot_config.symbol} | "
+            f"Budget=${self.bot_config.budget_usd:.2f} | MaxDD=${self.bot_config.max_drawdown_usd:.2f} | "
+            f"Lot={self.bot_config.lot_size}",
+            flush=True,
+        )
+        try:
+            while True:
+                state = self.step()
+                print(
+                    f"[{state['updatedAt']}] {state['symbol']} bid={state['bid']} | "
+                    f"Eq=${state['allocatedEquityUsd']:.2f} (PnL={state['totalPnlUsd']:+.2f}) | "
+                    f"Open={len(state['openPositions'])} Closed={state['closedTrades']} "
+                    f"WR={state['winRatePct']:.1f}%",
+                    flush=True,
+                )
+                time.sleep(self.bot_config.poll_seconds)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            self.disconnect()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Live Demo BTCUSDm trader ($100 budget cap)")
+    parser.add_argument("--symbol", default="BTCUSDm")
+    parser.add_argument("--budget", type=float, default=100.0)
+    parser.add_argument("--max-dd", type=float, default=25.0)
+    parser.add_argument("--lot", type=float, default=0.01)
+    parser.add_argument("--poll", type=float, default=5.0)
+    parser.add_argument("--once", action="store_true", help="Run a single poll cycle and exit")
+    args = parser.parse_args()
+
+    mt5_cfg = ExnessMT5Config.from_env()
+    bot_cfg = LiveBotConfig(
+        symbol=args.symbol,
+        budget_usd=args.budget,
+        max_drawdown_usd=args.max_dd,
+        lot_size=args.lot,
+        poll_seconds=args.poll,
+    )
+    trader = DemoLiveTrader(mt5_cfg, bot_cfg)
+    if args.once:
+        trader.connect()
+        try:
+            state = trader.step()
+            print(json.dumps(state, indent=2))
+        finally:
+            trader.disconnect()
+    else:
+        trader.run_forever()
+
+
+if __name__ == "__main__":
+    main()

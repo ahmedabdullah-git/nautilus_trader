@@ -1,10 +1,10 @@
-import type { ChartPayload, GoldOverviewPayload, StrategyFormValues } from "@/types";
+import type { ChartPayload, GoldOverviewPayload, LiveBotStatus, StrategyFormValues } from "@/types";
 
 export type SupportedSymbol = "XAUUSDm" | "BTCUSDm";
 
 export const SUPPORTED_PAIRS: readonly { symbol: SupportedSymbol; label: string }[] = [
-  { symbol: "XAUUSDm", label: "Gold" },
   { symbol: "BTCUSDm", label: "Bitcoin" },
+  { symbol: "XAUUSDm", label: "Gold" },
 ];
 
 export async function fetchMarketChart(
@@ -52,4 +52,12 @@ export async function fetchMarketOverview(
     throw new Error(body || `HTTP ${res.status}`);
   }
   return (await res.json()) as GoldOverviewPayload;
+}
+
+export async function fetchBotStatus(): Promise<LiveBotStatus> {
+  const res = await fetch("/api/bot/status");
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}`);
+  }
+  return (await res.json()) as LiveBotStatus;
 }
