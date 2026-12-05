@@ -337,3 +337,18 @@ def test_binance_step_logs_signal_decision_and_slot_snapshots(tmp_path: Path, mo
     lines = [json.loads(line) for line in events_file.read_text(encoding="utf-8").splitlines() if line.strip()]
     assert any(ev.get("event") == "SIGNAL_DECISION" for ev in lines)
     assert len(client.orders) == 0
+
+
+def test_configure_margin_ignores_open_order_restart_codes(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = BinanceFuturesDemoClient("https://demo-fapi.binance.com", "k", "s")
+    calls: list[tuple[str, str]] = []
+
+    def fake_signed(method: str, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        calls.append((method, path))
+        if path == "/fapi/v1/marginType":
+            raise RuntimeError('Binance POST /fapi/v1/marginType HTTP 400: {"code":-4067,"msg":"open orders"}')
+        return {"leverage": 10}
+
+    monkeypatch.setattr(client, "_signed_request", fake_signed)
+    client.configure_margin_and_leverage("BTCUSDT", 10, "ISOLATED")
+    assert calls == [("POST", "/fapi/v1/marginType"), ("POST", "/fapi/v1/leverage")]
