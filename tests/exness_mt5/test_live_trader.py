@@ -278,13 +278,17 @@ def test_bot_includes_alligator_m5_slot_and_blocks_entries_on_spread_spike(tmp_p
 
 
 def test_policy_d_selector_ranking_consensus_and_ltf_cooldown(tmp_path: Path) -> None:
-    # Exact 4 Policy D slots (M5 stoch_pullback removed)
+    # Exact 3 BTC & 2 Gold 6-month-validated Policy D slots
     slot_pairs = [(s.timeframe, s.strategy) for s in DEFAULT_BTC_SLOTS]
     assert slot_pairs == [
         ("M15", "cci_hook"),
-        ("M15", "vwap_pullback"),
         ("M5", "alligator_aroon_adx"),
         ("M1", "stoch_pullback"),
+    ]
+    gold_pairs = [(s.timeframe, s.strategy) for s in DEFAULT_GOLD_DAYTRADE_SLOTS]
+    assert gold_pairs == [
+        ("M15", "donchian_vhf"),
+        ("M15", "vidya_macd"),
     ]
 
     mt5 = FakeBotMT5(trade_mode=0)

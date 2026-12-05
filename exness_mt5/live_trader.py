@@ -63,16 +63,13 @@ ENGINE_SCORE_WEIGHT: dict[str, int] = {
 
 DEFAULT_BTC_SLOTS: tuple[StrategySlot, ...] = (
     StrategySlot(timeframe="M15", strategy="cci_hook", sl_atr_mult=2.0, tp_atr_mult=4.0),
-    StrategySlot(timeframe="M15", strategy="vwap_pullback", sl_atr_mult=2.0, tp_atr_mult=4.0),
     StrategySlot(timeframe="M5", strategy="alligator_aroon_adx", sl_atr_mult=2.0, tp_atr_mult=4.0),
     StrategySlot(timeframe="M1", strategy="stoch_pullback", sl_atr_mult=2.0, tp_atr_mult=4.0),
 )
 
 DEFAULT_GOLD_DAYTRADE_SLOTS: tuple[StrategySlot, ...] = (
-    StrategySlot(timeframe="M15", strategy="vidya_macd", sl_atr_mult=2.0, tp_atr_mult=4.0, bars=300),
-    StrategySlot(timeframe="M5", strategy="vidya_macd", sl_atr_mult=2.0, tp_atr_mult=4.0, bars=300),
-    StrategySlot(timeframe="M15", strategy="kama_hma", sl_atr_mult=2.0, tp_atr_mult=4.0, bars=300),
     StrategySlot(timeframe="M15", strategy="donchian_vhf", sl_atr_mult=2.0, tp_atr_mult=4.0, bars=300),
+    StrategySlot(timeframe="M15", strategy="vidya_macd", sl_atr_mult=2.0, tp_atr_mult=4.0, bars=300),
 )
 
 
@@ -797,7 +794,7 @@ def main() -> None:
     parser.add_argument(
         "--gold-daytrade",
         action="store_true",
-        help="Use Gold (XAUUSDm) day-trade preset (M15/M5 VIDYA+MACD, M15 KAMA+HMA, M15 Donchian+VHF, 07-16 UTC entries, 20:30 UTC EOD flat)",
+        help="Use Gold (XAUUSDm) day-trade preset (M15 Donchian+VHF, M15 VIDYA+MACD, 07-16 UTC entries, 20:30 UTC EOD flat)",
     )
     parser.add_argument("--symbol", default="BTCUSDm")
     parser.add_argument("--budget", type=float, default=100.0)
