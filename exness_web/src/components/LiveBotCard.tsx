@@ -133,6 +133,25 @@ export function LiveBotCard({ bot }: LiveBotCardProps) {
                 : ""}
             </Badge>
           )}
+          {bot.selectorStatus?.htfMacro && bot.selectorStatus.htfMacro !== "ANY" && (
+            <Badge
+              variant={
+                bot.selectorStatus.htfMacro === "BUY"
+                  ? "bull"
+                  : bot.selectorStatus.htfMacro === "SELL"
+                    ? "bear"
+                    : "outline"
+              }
+              title={`Macro gate: H4 EMA200=${bot.selectorStatus.h4Bias ?? "--"} · H1 EMA50/200=${bot.selectorStatus.h1Bias ?? "--"}`}
+            >
+              H4/H1: {bot.selectorStatus.htfMacro}
+            </Badge>
+          )}
+          {bot.selectorStatus?.weekendPaused && (
+            <Badge variant="gold" title="Mon-Fri only: Sat/Sun weekend chop skipped automatically">
+              WEEKEND PAUSE
+            </Badge>
+          )}
           {bot.selectorStatus?.ltfPaused && bot.selectorStatus.ltfCooldownUntilUtc && (
             <Badge variant="gold" title="90m M1/M5 cooldown after stop-out (M15 stays live)">
               M1/M5 Cool {bot.selectorStatus.ltfCooldownUntilUtc.slice(11, 16)} UTC

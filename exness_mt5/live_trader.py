@@ -86,6 +86,7 @@ class LiveBotConfig:
     poll_seconds: float = 5.0
     deviation: int = 50
     day_trade: bool = False
+    weekday_only: bool = True
     entry_start_utc: int = 7
     entry_end_utc: int = 16
     flat_hour_utc: int = 20
@@ -93,6 +94,7 @@ class LiveBotConfig:
     min_confidence: int = 70
     m15_boss_adx_min: float = 20.0
     require_m15_consensus_for_ltf: bool = True
+    require_htf_macro_gate: bool = True
     ltf_loss_cooldown_minutes: int = 90
     exit_on_m15_ema200_breach: bool = True
     slots: tuple[StrategySlot, ...] = DEFAULT_BTC_SLOTS
@@ -150,6 +152,12 @@ class DemoLiveTrader:
             "close": None,
             "ema200": None,
             "barCloseTs": 0,
+        }
+        self._htf_cache_bar_ts: int | None = None
+        self._htf_cache_macro: dict[str, Any] = {
+            "side": "ANY",
+            "h1Bias": "NEUTRAL",
+            "h4Bias": "NEUTRAL",
         }
 
     @property
@@ -364,10 +372,10 @@ class DemoLiveTrader:
         return payload
 
     def _is_entry_window_open(self, now_utc: datetime) -> bool:
+        if (self.bot_config.weekday_only or self.bot_config.day_trade) and now_utc.weekday() >= 5:
+            return False
         if not self.bot_config.day_trade:
             return True
-        if now_utc.weekday() >= 5:  # Saturday/Sunday
-            return False
         return self.bot_config.entry_start_utc <= now_utc.hour <= self.bot_config.entry_end_utc
 
     def _is_eod_flatten_time(self, now_utc: datetime) -> bool:
@@ -554,14 +562,58 @@ class DemoLiveTrader:
         until_dt = datetime.fromtimestamp(close_ts, tz=timezone.utc) + timedelta(minutes=cooldown_min)
         return until_dt if now_utc < until_dt else None
 
+    def _get_htf_macro_bias(self) -> dict[str, Any]:
+        """Compute Row 7 macro gate: H4 close vs EMA200 + H1 EMA50/200 alignment (cached per H1 bar)."""
+        h1_tf = getattr(self.mt5, MT5_TIMEFRAMES["H1"], None)
+        h4_tf = getattr(self.mt5, MT5_TIMEFRAMES["H4"], None)
+        if h1_tf is None or h4_tf is None:
+            return self._htf_cache_macro
+        h1_rates = self.mt5.copy_rates_from_pos(self.bot_config.symbol, h1_tf, 1, 260)
+        if h1_rates is None or len(h1_rates) < 85:
+            return self._htf_cache_macro
+        latest_h1_ts = int(h1_rates[-1]["time"])
+        if self._htf_cache_bar_ts == latest_h1_ts:
+            return self._htf_cache_macro
+
+        h4_rates = self.mt5.copy_rates_from_pos(self.bot_config.symbol, h4_tf, 1, 260)
+        if h4_rates is None or len(h4_rates) < 85:
+            return self._htf_cache_macro
+
+        def _ema_close(rates_arr: Any) -> tuple[float, float, float]:
+            c = pd.Series(pd.DataFrame(rates_arr)["close"].astype(float))
+            e50 = float(c.ewm(span=50, adjust=False).mean().iloc[-1])
+            e200 = float(c.ewm(span=200, adjust=False).mean().iloc[-1])
+            return float(c.iloc[-1]), e50, e200
+
+        h1_c, h1_e50, h1_e200 = _ema_close(h1_rates)
+        h4_c, _h4_e50, h4_e200 = _ema_close(h4_rates)
+
+        h1_bias = (
+            "BUY"
+            if (h1_e50 > h1_e200 and h1_c > h1_e200)
+            else ("SELL" if (h1_e50 < h1_e200 and h1_c < h1_e200) else "NEUTRAL")
+        )
+        h4_bias = "BUY" if h4_c > h4_e200 else ("SELL" if h4_c < h4_e200 else "NEUTRAL")
+        side = h1_bias if (h1_bias in ("BUY", "SELL") and h1_bias == h4_bias) else "NEUTRAL"
+
+        self._htf_cache_bar_ts = latest_h1_ts
+        self._htf_cache_macro = {
+            "side": side,
+            "h1Bias": h1_bias,
+            "h4Bias": h4_bias,
+        }
+        return self._htf_cache_macro
+
     def _select_best_signal(
         self,
         candidates: list[dict[str, Any]],
         m15_consensus: dict[str, Any],
         ltf_in_cooldown: bool,
+        htf_macro: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
-        """Policy D all-slot selector: enforce conf>=70, M15 consensus + cooldown on M1/M5, rank by score."""
+        """Policy D + Row 7 selector: HTF macro gate, conf>=70, M15 consensus + cooldown on M1/M5, rank by score."""
         boss_side = str(m15_consensus.get("side", "NEUTRAL"))
+        macro_side = str(htf_macro.get("side", "ANY")) if htf_macro is not None else "ANY"
         ranked: list[tuple[int, dict[str, Any]]] = []
         for cand in candidates:
             conf = int(cand.get("confidence", 0))
@@ -570,6 +622,8 @@ class DemoLiveTrader:
             tf = str(cand.get("timeframe", ""))
             side = str(cand.get("side", ""))
             strat = str(cand.get("strategy", ""))
+            if self.bot_config.require_htf_macro_gate and macro_side != "ANY" and side != macro_side:
+                continue
             if tf in ("M1", "M5"):
                 if ltf_in_cooldown:
                     continue
@@ -587,6 +641,7 @@ class DemoLiveTrader:
             "score": best_score,
             "candidatesCount": len(candidates),
             "m15Consensus": boss_side,
+            "htfMacro": macro_side,
         }
 
     def step(self, now_utc: datetime | None = None) -> dict[str, Any]:
@@ -656,8 +711,10 @@ class DemoLiveTrader:
 
         ltf_cooldown_until = self._compute_ltf_cooldown_until(closed_deals, now)
         ltf_in_cooldown = ltf_cooldown_until is not None
+        htf_macro = self._get_htf_macro_bias()
+        weekend_paused = bool((self.bot_config.weekday_only or self.bot_config.day_trade) and now.weekday() >= 5)
 
-        # Policy D: evaluate ALL slots whose candle closed and pick the single highest-scoring trade
+        # Policy D + Row 7: evaluate ALL slots whose candle closed and pick the single highest-scoring trade
         entry_allowed = self._is_entry_window_open(now) and not bool(guard_status["blocked"])
         if self.halted_reason is None and entry_allowed and len(positions) < self.bot_config.max_open_positions:
             candidates: list[dict[str, Any]] = []
@@ -665,7 +722,7 @@ class DemoLiveTrader:
                 sig = self._evaluate_slot(slot)
                 if sig is not None:
                     candidates.append(sig)
-            best_sig = self._select_best_signal(candidates, m15_consensus, ltf_in_cooldown)
+            best_sig = self._select_best_signal(candidates, m15_consensus, ltf_in_cooldown, htf_macro=htf_macro)
             if best_sig is not None:
                 self._place_demo_order(best_sig)
                 positions = self._get_bot_positions()
@@ -710,7 +767,7 @@ class DemoLiveTrader:
             "entryWindowUtc": (
                 f"{self.bot_config.entry_start_utc:02d}:00-{self.bot_config.entry_end_utc:02d}:59 UTC"
                 if self.bot_config.day_trade
-                else "24/7"
+                else ("Mon-Fri UTC" if self.bot_config.weekday_only else "24/7")
             ),
             "flatAtUtc": (
                 f"{self.bot_config.flat_hour_utc:02d}:{self.bot_config.flat_minute_utc:02d} UTC"
@@ -733,7 +790,7 @@ class DemoLiveTrader:
             "ask": float(tick.ask) if tick is not None else None,
             "guardStatus": guard_status,
             "selectorStatus": {
-                "policy": "POLICY_D",
+                "policy": "POLICY_D_MACRO",
                 "minConfidence": self.bot_config.min_confidence,
                 "m15Consensus": m15_consensus["side"],
                 "m15Adx": m15_consensus["adx"],
@@ -741,6 +798,10 @@ class DemoLiveTrader:
                 "m15StTrend": m15_consensus["stTrend"],
                 "m15Close": m15_consensus["close"],
                 "m15Ema200": m15_consensus["ema200"],
+                "htfMacro": htf_macro["side"],
+                "h1Bias": htf_macro["h1Bias"],
+                "h4Bias": htf_macro["h4Bias"],
+                "weekendPaused": weekend_paused,
                 "trendShiftExit": "M15_EMA200_BREACH" if self.bot_config.exit_on_m15_ema200_breach else "OFF",
                 "ltfPaused": ltf_in_cooldown,
                 "ltfCooldownUntilUtc": ltf_cooldown_until.isoformat() if ltf_cooldown_until is not None else None,
@@ -774,14 +835,25 @@ class DemoLiveTrader:
         )
         try:
             while True:
-                state = self.step()
-                print(
-                    f"[{state['updatedAt']}] {state['symbol']} bid={state['bid']} | "
-                    f"Eq=${state['allocatedEquityUsd']:.2f} (PnL={state['totalPnlUsd']:+.2f}) | "
-                    f"Open={len(state['openPositions'])} Closed={state['closedTrades']} "
-                    f"WR={state['winRatePct']:.1f}%",
-                    flush=True,
-                )
+                try:
+                    state = self.step()
+                    print(
+                        f"[{state['updatedAt']}] {state['symbol']} bid={state['bid']} | "
+                        f"Eq=${state['allocatedEquityUsd']:.2f} (PnL={state['totalPnlUsd']:+.2f}) | "
+                        f"Open={len(state['openPositions'])} Closed={state['closedTrades']} "
+                        f"WR={state['winRatePct']:.1f}%",
+                        flush=True,
+                    )
+                except Exception as exc:
+                    self._log_event({"event": "STEP_ERROR", "error": str(exc)})
+                    print(f"[DemoLiveTrader] Transient error: {exc} — reconnecting in 5s", flush=True)
+                    time.sleep(5.0)
+                    try:
+                        self.disconnect()
+                        self.connect()
+                    except Exception as reconn_exc:
+                        print(f"[DemoLiveTrader] Reconnect retry failed: {reconn_exc}", flush=True)
+                    continue
                 time.sleep(self.bot_config.poll_seconds)
         except KeyboardInterrupt:
             pass
