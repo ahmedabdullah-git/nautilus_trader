@@ -1,13 +1,19 @@
 import type { ChartPayload, GoldOverviewPayload, StrategyFormValues } from "@/types";
 
-export const GOLD_SYMBOL = "XAUUSDm";
+export type SupportedSymbol = "XAUUSDm" | "BTCUSDm";
 
-export async function fetchGoldChart(
+export const SUPPORTED_PAIRS: readonly { symbol: SupportedSymbol; label: string }[] = [
+  { symbol: "XAUUSDm", label: "Gold" },
+  { symbol: "BTCUSDm", label: "Bitcoin" },
+];
+
+export async function fetchMarketChart(
+  symbol: SupportedSymbol,
   timeframe: string,
   params: StrategyFormValues,
 ): Promise<ChartPayload> {
   const query = new URLSearchParams({
-    symbol: GOLD_SYMBOL,
+    symbol,
     timeframe,
     bars: String(params.bars),
     fast_ema: String(params.fastEma),
@@ -25,8 +31,12 @@ export async function fetchGoldChart(
   return (await res.json()) as ChartPayload;
 }
 
-export async function fetchGoldOverview(params: StrategyFormValues): Promise<GoldOverviewPayload> {
+export async function fetchMarketOverview(
+  symbol: SupportedSymbol,
+  params: StrategyFormValues,
+): Promise<GoldOverviewPayload> {
   const query = new URLSearchParams({
+    symbol,
     timeframes: "M5,M15,M30,H1,H4",
     bars: String(Math.min(params.bars, 1000)),
     fast_ema: String(params.fastEma),
@@ -36,7 +46,7 @@ export async function fetchGoldOverview(params: StrategyFormValues): Promise<Gol
     use_filters: String(params.useFilters),
     session_only: String(params.sessionOnly),
   });
-  const res = await fetch(`/api/gold/overview?${query.toString()}`);
+  const res = await fetch(`/api/overview?${query.toString()}`);
   if (!res.ok) {
     const body = await res.text();
     throw new Error(body || `HTTP ${res.status}`);

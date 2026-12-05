@@ -89,3 +89,9 @@ def test_api_health_and_chart_endpoints() -> None:
     assert len(items) == 3
     assert items[0]["symbol"] == "XAUUSDm"
     assert items[0]["timeframe"] == "M5"
+
+    btc_overview = client.get("/api/overview?symbol=BTCUSDm&timeframes=M5,M15&bars=120")
+    assert btc_overview.status_code == 200
+    btc_items = btc_overview.json()["items"]
+    assert len(btc_items) == 2
+    assert btc_items[0]["symbol"] == "BTCUSDm"

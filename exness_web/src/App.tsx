@@ -1,5 +1,14 @@
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
-import { Activity, Coins, Pause, Play, RefreshCw, TrendingDown, TrendingUp } from "lucide-react";
+import {
+  Activity,
+  Bitcoin,
+  Coins,
+  Pause,
+  Play,
+  RefreshCw,
+  TrendingDown,
+  TrendingUp,
+} from "lucide-react";
 import { useState } from "react";
 import { GoldTimeframeMatrix } from "@/components/GoldTimeframeMatrix";
 import { LiveChart } from "@/components/LiveChart";
@@ -8,27 +17,35 @@ import { DEFAULT_STRATEGY_PARAMS, StrategyForm } from "@/components/StrategyForm
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
-import { fetchGoldChart, fetchGoldOverview, GOLD_SYMBOL } from "@/lib/api";
+import {
+  fetchMarketChart,
+  fetchMarketOverview,
+  SUPPORTED_PAIRS,
+  type SupportedSymbol,
+} from "@/lib/api";
 import type { StrategyFormValues } from "@/types";
 
 const TIMEFRAMES = ["M1", "M5", "M15", "M30", "H1", "H4"];
 
 export function App() {
+  const [symbol, setSymbol] = useState<SupportedSymbol>("XAUUSDm");
   const [timeframe, setTimeframe] = useState("M15");
   const [params, setParams] = useState<StrategyFormValues>(DEFAULT_STRATEGY_PARAMS);
   const [showStructure, setShowStructure] = useState(true);
   const [livePolling, setLivePolling] = useState(true);
 
+  const pairMeta = SUPPORTED_PAIRS.find((p) => p.symbol === symbol) ?? SUPPORTED_PAIRS[0];
+
   const chartQuery = useQuery({
-    queryKey: ["gold-chart", timeframe, params],
-    queryFn: () => fetchGoldChart(timeframe, params),
+    queryKey: ["market-chart", symbol, timeframe, params],
+    queryFn: () => fetchMarketChart(symbol, timeframe, params),
     refetchInterval: livePolling ? 2000 : false,
     placeholderData: keepPreviousData,
   });
 
   const overviewQuery = useQuery({
-    queryKey: ["gold-overview", params],
-    queryFn: () => fetchGoldOverview(params),
+    queryKey: ["market-overview", symbol, params],
+    queryFn: () => fetchMarketOverview(symbol, params),
     refetchInterval: livePolling ? 6000 : false,
     placeholderData: keepPreviousData,
   });
@@ -51,10 +68,26 @@ export function App() {
                   : "bg-slate-500"
               }`}
             />
-            <div className="flex items-center gap-1.5">
-              <Coins className="h-4 w-4 text-amber-400" />
-              <h1 className="text-sm font-bold tracking-tight">Gold ({GOLD_SYMBOL}) VixAlgo</h1>
+
+            <div className="flex items-center gap-1 rounded-md border border-border bg-background p-0.5">
+              {SUPPORTED_PAIRS.map((pair) => (
+                <Button
+                  key={pair.symbol}
+                  type="button"
+                  size="sm"
+                  variant={pair.symbol === symbol ? "default" : "ghost"}
+                  onClick={() => setSymbol(pair.symbol)}
+                >
+                  {pair.symbol === "XAUUSDm" ? (
+                    <Coins className="h-3.5 w-3.5" />
+                  ) : (
+                    <Bitcoin className="h-3.5 w-3.5" />
+                  )}
+                  {pair.label} ({pair.symbol})
+                </Button>
+              ))}
             </div>
+
             {data?.account && (
               <Badge variant="secondary" className="font-mono">
                 #{data.account.login} · {data.account.server} · ${data.account.equity.toFixed(2)}{" "}
@@ -120,6 +153,8 @@ export function App() {
 
       <div className="grid grid-cols-1 items-start gap-3 lg:grid-cols-[260px_minmax(0,1fr)]">
         <GoldTimeframeMatrix
+          symbol={symbol}
+          label={pairMeta.label}
           items={overviewItems}
           activeTimeframe={timeframe}
           onSelectTimeframe={setTimeframe}
@@ -133,7 +168,7 @@ export function App() {
               API error:{" "}
               {chartQuery.error instanceof Error
                 ? chartQuery.error.message
-                : "Failed to load Gold data"}
+                : `Failed to load ${pairMeta.label} data`}
             </div>
           )}
 
@@ -142,7 +177,7 @@ export function App() {
               <Card>
                 <CardContent className="p-3">
                   <div className="text-[11px] uppercase tracking-wider text-muted-foreground">
-                    Gold Signal ({timeframe})
+                    {pairMeta.label} Signal ({timeframe})
                   </div>
                   <div className="mt-1 flex items-center gap-1.5 text-base font-bold">
                     {data.regime.trend === "BULL" ? (
@@ -240,7 +275,7 @@ export function App() {
             </CardContent>
           </Card>
 
-          <SignalsTable signals={data?.signals ?? []} />
+          <SignalsTable label={pairMeta.label} signals={data?.signals ?? []} />
         </div>
       </div>
     </div>
