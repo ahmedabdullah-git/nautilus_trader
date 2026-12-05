@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import math
 import threading
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import pandas as pd
@@ -443,6 +445,17 @@ def create_app(
             return {"symbol": symbol, "items": items}
         except Exception as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.get("/api/bot/status")
+    def bot_status() -> dict[str, Any]:
+        state_file = Path("logs") / "btc_live_bot.json"
+        if not state_file.is_file():
+            return {"status": "STOPPED", "message": "Live Demo bot is not running."}
+        try:
+            data = json.loads(state_file.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Failed to read bot state: {exc}") from exc
+        return data
 
     return app
 
