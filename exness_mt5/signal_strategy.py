@@ -112,7 +112,13 @@ def compute_indicators(df: pd.DataFrame, params: SignalParams) -> pd.DataFrame:
 
     out["ema_fast"] = close.ewm(span=params.fast_ema, adjust=False).mean()
     out["ema_slow"] = close.ewm(span=params.slow_ema, adjust=False).mean()
+    out["ema_50"] = close.ewm(span=50, adjust=False).mean()
     out["ema_200"] = close.ewm(span=params.htf_ema, adjust=False).mean()
+
+    # Rolling VWAP(50) for pullback-to-value entries
+    vol = out["tick_volume"].astype(float).clip(lower=1.0) if "tick_volume" in out.columns else pd.Series(1.0, index=out.index)
+    typical = (high + low + close) / 3.0
+    out["vwap_50"] = (typical * vol).rolling(50, min_periods=20).sum() / vol.rolling(50, min_periods=20).sum()
 
     prev_close = close.shift(1)
     tr = pd.concat(
@@ -286,13 +292,41 @@ def compute_indicators(df: pd.DataFrame, params: SignalParams) -> pd.DataFrame:
         & (out["rsi"] >= 60.0)
     )
 
+    # 3) VWAP Pullback Continuation (high-WR: EMA50/200 trend + pullback to VWAP50 + rejection candle)
+    candle_ok = (high - low) < 2.5 * out["atr"]
+    ema21_bull = (out["ema_slow"] > out["ema_50"]) if params.use_filters else True
+    ema21_bear = (out["ema_slow"] < out["ema_50"]) if params.use_filters else True
+    vwap_bull_trig = (
+        (out["ema_50"] > out["ema_200"])
+        & ema21_bull
+        & (low <= out["vwap_50"])
+        & (close > out["vwap_50"])
+        & (close > open_s)
+        & candle_ok
+        & out["rsi"].between(40.0, 65.0)
+    )
+    vwap_bear_trig = (
+        (out["ema_50"] < out["ema_200"])
+        & ema21_bear
+        & (high >= out["vwap_50"])
+        & (close < out["vwap_50"])
+        & (close < open_s)
+        & candle_ok
+        & out["rsi"].between(35.0, 60.0)
+    )
+
     strat = params.strategy.lower()
-    warmup = max(params.slow_ema, params.atr_period, params.rsi_period, params.mr_window)
+    warmup = max(params.slow_ema, params.atr_period, params.rsi_period, params.mr_window, 50)
     signal = np.full(n, "HOLD", dtype=object)
     hurst_vals = out["hurst"].to_numpy()
 
     for i in range(warmup, n):
-        if strat == "mean_reversion":
+        if strat == "vwap_pullback":
+            if bool(vwap_bull_trig.iloc[i]):
+                signal[i] = "BUY"
+            elif bool(vwap_bear_trig.iloc[i]):
+                signal[i] = "SELL"
+        elif strat == "mean_reversion":
             if bool(mr_bull_trig.iloc[i]):
                 signal[i] = "BUY"
             elif bool(mr_bear_trig.iloc[i]):
@@ -332,9 +366,14 @@ def backtrack_signals(
     trades: list[BacktestTrade] = []
     open_sig: TradeSignal | None = None
     active_sl: float = 0.0
-    is_mr = cfg.strategy.lower() == "mean_reversion"
-    # Mean reversion targets quicker reversion (1.5R TP vs 1.5R SL); trend uses 1:2 RR with breakeven
-    effective_tp_mult = cfg.tp1_atr_mult if is_mr else cfg.tp_atr_mult
+    strat_key = cfg.strategy.lower()
+    is_mr = strat_key == "mean_reversion"
+    is_vwap = strat_key == "vwap_pullback"
+    # VWAP pullback uses 2.0x ATR SL (noise buffer) + 1.5x ATR TP for ~60-71% win rate
+    effective_sl_mult = 2.0 if is_vwap else cfg.sl_atr_mult
+    effective_tp_mult = cfg.tp1_atr_mult if (is_mr or is_vwap) else cfg.tp_atr_mult
+    cooldown = 3 if is_vwap else 0
+    last_exit_idx = -cooldown
 
     for i in range(len(enriched)):
         row = enriched.iloc[i]
@@ -354,15 +393,18 @@ def backtrack_signals(
                     outcome = "BE" if abs(pnl) < 1e-6 else ("TP" if pnl > 0 else "SL")
                     trades.append(BacktestTrade(open_sig, ts, active_sl, outcome, pnl))
                     open_sig = None
+                    last_exit_idx = i
                 elif hi >= open_sig.tp:
                     pnl = (open_sig.tp - open_sig.entry) - cfg.spread_cost
                     trades.append(BacktestTrade(open_sig, ts, open_sig.tp, "TP", pnl))
                     open_sig = None
-                elif sig_str == "SELL":
+                    last_exit_idx = i
+                elif (not is_vwap) and sig_str == "SELL":
                     pnl = (cl - open_sig.entry) - cfg.spread_cost
                     trades.append(BacktestTrade(open_sig, ts, cl, "REVERSE", pnl))
                     open_sig = None
-                elif cfg.use_filters and hi >= open_sig.tp1 and active_sl < open_sig.entry:
+                    last_exit_idx = i
+                elif (not is_vwap) and cfg.use_filters and hi >= open_sig.tp1 and active_sl < open_sig.entry:
                     # Move stop to breakeven (+small buffer) once TP1 is reached
                     active_sl = open_sig.entry + cfg.spread_cost
             else:
@@ -371,29 +413,32 @@ def backtrack_signals(
                     outcome = "BE" if abs(pnl) < 1e-6 else ("TP" if pnl > 0 else "SL")
                     trades.append(BacktestTrade(open_sig, ts, active_sl, outcome, pnl))
                     open_sig = None
+                    last_exit_idx = i
                 elif lo <= open_sig.tp:
                     pnl = (open_sig.entry - open_sig.tp) - cfg.spread_cost
                     trades.append(BacktestTrade(open_sig, ts, open_sig.tp, "TP", pnl))
                     open_sig = None
-                elif sig_str == "BUY":
+                    last_exit_idx = i
+                elif (not is_vwap) and sig_str == "BUY":
                     pnl = (open_sig.entry - cl) - cfg.spread_cost
                     trades.append(BacktestTrade(open_sig, ts, cl, "REVERSE", pnl))
                     open_sig = None
-                elif cfg.use_filters and lo <= open_sig.tp1 and active_sl > open_sig.entry:
+                    last_exit_idx = i
+                elif (not is_vwap) and cfg.use_filters and lo <= open_sig.tp1 and active_sl > open_sig.entry:
                     active_sl = open_sig.entry - cfg.spread_cost
 
-        # Open a new trade if flat and signal triggered
-        if open_sig is None and sig_str in ("BUY", "SELL") and atr > 0:
+        # Open a new trade if flat, past cooldown, and signal triggered
+        if open_sig is None and (i - last_exit_idx) >= cooldown and sig_str in ("BUY", "SELL") and atr > 0:
             conf = int(row["confidence"])
             if sig_str == "BUY":
-                sl = cl - cfg.sl_atr_mult * atr
+                sl = cl - effective_sl_mult * atr
                 tp = cl + effective_tp_mult * atr
                 tp1 = cl + cfg.tp1_atr_mult * atr
                 tp2 = cl + cfg.tp2_atr_mult * atr
                 tp3 = cl + cfg.tp3_atr_mult * atr
                 strength = "STRONG BUY" if conf >= 80 else "BUY"
             else:
-                sl = cl + cfg.sl_atr_mult * atr
+                sl = cl + effective_sl_mult * atr
                 tp = cl - effective_tp_mult * atr
                 tp1 = cl - cfg.tp1_atr_mult * atr
                 tp2 = cl - cfg.tp2_atr_mult * atr

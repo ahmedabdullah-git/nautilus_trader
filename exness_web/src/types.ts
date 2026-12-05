@@ -45,7 +45,7 @@ export interface SignalRecord {
   pnl: number;
 }
 
-export type StrategyMode = "trend" | "mean_reversion" | "hurst_auto";
+export type StrategyMode = "vwap_pullback" | "trend" | "mean_reversion" | "hurst_auto";
 
 export interface RegimeInfo {
   trend: "BULL" | "BEAR";
