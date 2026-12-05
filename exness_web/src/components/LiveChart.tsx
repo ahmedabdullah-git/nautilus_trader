@@ -13,14 +13,16 @@ import {
   type UTCTimestamp,
 } from "lightweight-charts";
 import { useEffect, useRef } from "react";
-import type { ChartPayload } from "../types";
+import type { CandlePoint, ChartPayload, LiveBotPosition } from "../types";
 
 interface LiveChartProps {
   data: ChartPayload | null;
+  liveCandle: CandlePoint | null;
+  openPosition: LiveBotPosition | null;
   showStructure: boolean;
 }
 
-export function LiveChart({ data, showStructure }: LiveChartProps) {
+export function LiveChart({ data, liveCandle, openPosition, showStructure }: LiveChartProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const candleSeriesRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
@@ -29,6 +31,7 @@ export function LiveChart({ data, showStructure }: LiveChartProps) {
   const supertrendSeriesRef = useRef<ISeriesApi<"Line"> | null>(null);
   const markersRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
   const priceLinesRef = useRef<IPriceLine[]>([]);
+  const posLinesRef = useRef<IPriceLine[]>([]);
   const lastViewKeyRef = useRef<string>("");
 
   useEffect(() => {
@@ -115,6 +118,7 @@ export function LiveChart({ data, showStructure }: LiveChartProps) {
       emaSlowSeriesRef.current = null;
       markersRef.current = null;
       priceLinesRef.current = [];
+      posLinesRef.current = [];
     };
   }, []);
 
@@ -242,6 +246,57 @@ export function LiveChart({ data, showStructure }: LiveChartProps) {
       lastViewKeyRef.current = viewKey;
     }
   }, [data, showStructure]);
+
+  // Real-time 250ms live candle tick update (zero gap between MT5 and chart)
+  useEffect(() => {
+    const candleSeries = candleSeriesRef.current;
+    if (!candleSeries || !liveCandle) return;
+    candleSeries.update({
+      time: liveCandle.time as UTCTimestamp,
+      open: liveCandle.open,
+      high: liveCandle.high,
+      low: liveCandle.low,
+      close: liveCandle.close,
+    });
+  }, [liveCandle]);
+
+  // Draw live open MT5 position Entry / SL / TP directly on the chart
+  useEffect(() => {
+    const candleSeries = candleSeriesRef.current;
+    if (!candleSeries) return;
+    for (const line of posLinesRef.current) {
+      candleSeries.removePriceLine(line);
+    }
+    posLinesRef.current = [];
+    if (!openPosition || !data || openPosition.symbol !== data.symbol) return;
+
+    posLinesRef.current.push(
+      candleSeries.createPriceLine({
+        price: openPosition.priceOpen,
+        color: "#facc15",
+        lineWidth: 2,
+        lineStyle: 0,
+        axisLabelVisible: true,
+        title: `LIVE ${openPosition.side} (${openPosition.profitUsd >= 0 ? "+" : ""}$${openPosition.profitUsd.toFixed(2)})`,
+      }),
+      candleSeries.createPriceLine({
+        price: openPosition.sl,
+        color: "#fb7185",
+        lineWidth: 2,
+        lineStyle: 0,
+        axisLabelVisible: true,
+        title: "LIVE SL",
+      }),
+      candleSeries.createPriceLine({
+        price: openPosition.tp,
+        color: "#34d399",
+        lineWidth: 2,
+        lineStyle: 0,
+        axisLabelVisible: true,
+        title: "LIVE TP",
+      }),
+    );
+  }, [openPosition, data]);
 
   return <div ref={containerRef} className="chart-container" />;
 }

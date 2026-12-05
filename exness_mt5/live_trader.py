@@ -76,9 +76,22 @@ class DemoLiveTrader:
         self.events_path = events_path if events_path is not None else EVENTS_FILE
         self.started_at_ts = int(time.time())
         self.started_at_iso = datetime.now(tz=timezone.utc).isoformat()
+        self.recent_events: list[dict[str, Any]] = []
+        # Resume previous session start time & recent events if state file exists
+        if self.state_path.is_file():
+            try:
+                prev = json.loads(self.state_path.read_text(encoding="utf-8"))
+                prev_iso = prev.get("startedAt")
+                if isinstance(prev_iso, str) and prev_iso:
+                    self.started_at_iso = prev_iso
+                    self.started_at_ts = int(datetime.fromisoformat(prev_iso).timestamp())
+                prev_events = prev.get("recentEvents")
+                if isinstance(prev_events, list):
+                    self.recent_events = prev_events[-20:]
+            except Exception:
+                pass
         self.last_bar_time: dict[str, int] = {}
         self.halted_reason: str | None = None
-        self.recent_events: list[dict[str, Any]] = []
         self._connected = False
 
     @property
