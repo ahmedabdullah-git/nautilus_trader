@@ -275,3 +275,57 @@ def test_bot_includes_alligator_m5_slot_and_blocks_entries_on_spread_spike(tmp_p
     assert state["guardStatus"]["blocked"] is True
     assert "Spread spike" in str(state["guardStatus"]["reason"])
     assert len(mt5.sent_requests) == 0
+
+
+def test_policy_d_selector_ranking_consensus_and_ltf_cooldown(tmp_path: Path) -> None:
+    # Exact 4 Policy D slots (M5 stoch_pullback removed)
+    slot_pairs = [(s.timeframe, s.strategy) for s in DEFAULT_BTC_SLOTS]
+    assert slot_pairs == [
+        ("M15", "cci_hook"),
+        ("M15", "vwap_pullback"),
+        ("M5", "alligator_aroon_adx"),
+        ("M1", "stoch_pullback"),
+    ]
+
+    mt5 = FakeBotMT5(trade_mode=0)
+    trader = DemoLiveTrader(
+        ExnessMT5Config(),
+        LiveBotConfig(guards=MarketGuardConfig(fetch_live_calendar=False)),
+        mt5_module=mt5,
+        state_path=tmp_path / "p.json",
+        events_path=tmp_path / "p.jsonl",
+    )
+
+    cands = [
+        {"timeframe": "M1", "strategy": "stoch_pullback", "side": "BUY", "confidence": 85},
+        {"timeframe": "M5", "strategy": "alligator_aroon_adx", "side": "BUY", "confidence": 80},
+        {"timeframe": "M15", "strategy": "cci_hook", "side": "BUY", "confidence": 75},
+    ]
+    # 1) Ranks by composite score (M15 cci_hook: 75+20+12=107 beats M5 allig: 98 and M1 stoch: 89)
+    best = trader._select_best_signal(cands, {"side": "BUY", "adx": 28.0}, ltf_in_cooldown=False)
+    assert best is not None
+    assert best["timeframe"] == "M15"
+    assert best["strategy"] == "cci_hook"
+    assert best["score"] == 107
+
+    # 2) Below min_confidence=70 rejected
+    low = [{"timeframe": "M15", "strategy": "cci_hook", "side": "BUY", "confidence": 65}]
+    assert trader._select_best_signal(low, {"side": "BUY", "adx": 28.0}, ltf_in_cooldown=False) is None
+
+    # 3) When M15 consensus is NEUTRAL or SELL, M1/M5 BUY blocked while M15 BUY still allowed
+    ltf_only = cands[:2]
+    assert trader._select_best_signal(ltf_only, {"side": "NEUTRAL", "adx": 14.0}, ltf_in_cooldown=False) is None
+    assert trader._select_best_signal(ltf_only, {"side": "SELL", "adx": 30.0}, ltf_in_cooldown=False) is None
+    m15_still = trader._select_best_signal(cands, {"side": "NEUTRAL", "adx": 14.0}, ltf_in_cooldown=False)
+    assert m15_still is not None and m15_still["timeframe"] == "M15"
+
+    # 4) 90m LTF cooldown after M1/M5 loss blocks M1/M5 but keeps M15 live
+    loss_ts = int(datetime(2026, 12, 8, 10, 0, tzinfo=timezone.utc).timestamp())
+    deals = [{"entryComment": "nt-M1-stoch_pu", "profitUsd": -5.0, "closeTs": loss_ts}]
+    now_30m = datetime(2026, 12, 8, 10, 30, tzinfo=timezone.utc)
+    now_95m = datetime(2026, 12, 8, 11, 35, tzinfo=timezone.utc)
+    assert trader._compute_ltf_cooldown_until(deals, now_30m) is not None
+    assert trader._compute_ltf_cooldown_until(deals, now_95m) is None
+    assert trader._select_best_signal(ltf_only, {"side": "BUY", "adx": 28.0}, ltf_in_cooldown=True) is None
+    m15_cool = trader._select_best_signal(cands, {"side": "BUY", "adx": 28.0}, ltf_in_cooldown=True)
+    assert m15_cool is not None and m15_cool["timeframe"] == "M15"

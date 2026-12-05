@@ -6,7 +6,7 @@ import argparse
 import json
 import time
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -40,11 +40,31 @@ class StrategySlot:
     bars: int = 260
 
 
+TF_SCORE_WEIGHT: dict[str, int] = {
+    "H4": 25,
+    "H1": 22,
+    "M30": 20,
+    "M15": 20,
+    "M5": 10,
+    "M1": 0,
+}
+
+ENGINE_SCORE_WEIGHT: dict[str, int] = {
+    "cci_hook": 12,
+    "vwap_pullback": 10,
+    "vidya_macd": 10,
+    "alligator_aroon_adx": 8,
+    "kama_hma": 8,
+    "donchian_vhf": 8,
+    "ichimoku_tenkan": 6,
+    "stoch_pullback": 4,
+}
+
+
 DEFAULT_BTC_SLOTS: tuple[StrategySlot, ...] = (
     StrategySlot(timeframe="M15", strategy="cci_hook", sl_atr_mult=2.0, tp_atr_mult=4.0),
     StrategySlot(timeframe="M15", strategy="vwap_pullback", sl_atr_mult=2.0, tp_atr_mult=4.0),
     StrategySlot(timeframe="M5", strategy="alligator_aroon_adx", sl_atr_mult=2.0, tp_atr_mult=4.0),
-    StrategySlot(timeframe="M5", strategy="stoch_pullback", sl_atr_mult=2.0, tp_atr_mult=4.0),
     StrategySlot(timeframe="M1", strategy="stoch_pullback", sl_atr_mult=2.0, tp_atr_mult=4.0),
 )
 
@@ -73,6 +93,10 @@ class LiveBotConfig:
     entry_end_utc: int = 16
     flat_hour_utc: int = 20
     flat_minute_utc: int = 30
+    min_confidence: int = 70
+    m15_boss_adx_min: float = 20.0
+    require_m15_consensus_for_ltf: bool = True
+    ltf_loss_cooldown_minutes: int = 90
     slots: tuple[StrategySlot, ...] = DEFAULT_BTC_SLOTS
     guards: MarketGuardConfig = MarketGuardConfig()
 
@@ -119,6 +143,13 @@ class DemoLiveTrader:
         self.last_bar_time: dict[str, int] = {}
         self.halted_reason: str | None = None
         self._connected = False
+        self._m15_cache_bar_ts: int | None = None
+        self._m15_cache_consensus: dict[str, Any] = {
+            "side": "NEUTRAL",
+            "adx": None,
+            "emaBias": "NEUTRAL",
+            "stTrend": "NEUTRAL",
+        }
 
     @property
     def mt5(self) -> Any:
@@ -176,8 +207,9 @@ class DemoLiveTrader:
         deal_entry_in = getattr(self.mt5, "DEAL_ENTRY_IN", 0)
         deal_entry_out = getattr(self.mt5, "DEAL_ENTRY_OUT", 1)
 
-        # Pair open + close deals by position_id so opening commission/fee is included
+        # Pair open + close deals by position_id so opening commission/fee & entry comment are preserved
         in_fees_by_pos: dict[int, float] = {}
+        in_comment_by_pos: dict[int, str] = {}
         for d in deals:
             if int(getattr(d, "magic", 0)) != self.bot_config.magic_number:
                 continue
@@ -189,6 +221,9 @@ class DemoLiveTrader:
                         + float(getattr(d, "fee", 0.0))
                         + float(getattr(d, "swap", 0.0))
                     )
+                    c_in = str(getattr(d, "comment", "") or "")
+                    if c_in:
+                        in_comment_by_pos[pos_id] = c_in
 
         closed: list[dict[str, Any]] = []
         for d in deals:
@@ -203,9 +238,11 @@ class DemoLiveTrader:
                 + float(getattr(d, "swap", 0.0))
             )
             open_fees = in_fees_by_pos.pop(pos_id, 0.0)
+            entry_comment = in_comment_by_pos.get(pos_id, "") or str(getattr(d, "comment", "") or "")
             total_fees = open_fees + out_fees
             gross_profit = float(getattr(d, "profit", 0.0))
             net_profit = gross_profit + total_fees
+            close_ts = int(d.time)
             closed.append(
                 {
                     "deal": int(d.ticket),
@@ -217,7 +254,9 @@ class DemoLiveTrader:
                     "feesUsd": round(total_fees, 4),
                     "profitUsd": round(net_profit, 4),
                     "comment": str(getattr(d, "comment", "")),
-                    "time": datetime.fromtimestamp(int(d.time), tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+                    "entryComment": entry_comment,
+                    "closeTs": close_ts,
+                    "time": datetime.fromtimestamp(close_ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
                 }
             )
         return closed
@@ -394,6 +433,111 @@ class DemoLiveTrader:
         latest_range = float(high.iloc[-1] - low.iloc[-1])
         return latest_range / prior_atr
 
+    def _get_m15_consensus(self) -> dict[str, Any]:
+        """Compute Policy D M15 Trend Boss consensus (cached per closed M15 candle)."""
+        mt5_tf = getattr(self.mt5, MT5_TIMEFRAMES["M15"], None)
+        if mt5_tf is None:
+            return self._m15_cache_consensus
+        rates = self.mt5.copy_rates_from_pos(self.bot_config.symbol, mt5_tf, 1, 260)
+        if rates is None or len(rates) < 85:
+            return self._m15_cache_consensus
+        latest_ts = int(rates[-1]["time"])
+        if self._m15_cache_bar_ts == latest_ts:
+            return self._m15_cache_consensus
+
+        df = pd.DataFrame(rates)
+        df["time_str"] = [
+            datetime.fromtimestamp(int(t), tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
+            for t in df["time"]
+        ]
+        enr = compute_indicators(df, SignalParams(strategy="cci_hook"))
+        last = enr.iloc[-1]
+        close = float(last["close"])
+        ema50 = float(last["ema_50"])
+        ema200 = float(last["ema_200"])
+        st = int(last["st_trend"])
+        adx = round(float(last["adx"]), 1)
+
+        ema_bias = "BUY" if (ema50 > ema200 and close > ema200) else ("SELL" if (ema50 < ema200 and close < ema200) else "NEUTRAL")
+        st_bias = "BUY" if st == 1 else ("SELL" if st == -1 else "NEUTRAL")
+        if ema_bias in ("BUY", "SELL") and ema_bias == st_bias and adx >= self.bot_config.m15_boss_adx_min:
+            side = ema_bias
+        else:
+            side = "NEUTRAL"
+
+        self._m15_cache_bar_ts = latest_ts
+        self._m15_cache_consensus = {
+            "side": side,
+            "adx": adx,
+            "emaBias": ema_bias,
+            "stTrend": st_bias,
+        }
+        return self._m15_cache_consensus
+
+    def _compute_ltf_cooldown_until(
+        self,
+        closed_deals: list[dict[str, Any]],
+        now_utc: datetime,
+    ) -> datetime | None:
+        """Policy D: pause M1/M5 for N minutes after an M1/M5 stop-out (M15 stays live)."""
+        cooldown_min = self.bot_config.ltf_loss_cooldown_minutes
+        if cooldown_min <= 0 or not closed_deals:
+            return None
+
+        ltf_deals: list[dict[str, Any]] = []
+        for d in closed_deals:
+            comment = str(d.get("entryComment") or d.get("comment") or "")
+            parts = comment.split("-")
+            tf = parts[1].upper() if len(parts) >= 3 and parts[0] == "nt" else ""
+            if tf in ("M1", "M5"):
+                ltf_deals.append(d)
+        if not ltf_deals:
+            return None
+
+        latest = max(ltf_deals, key=lambda d: int(d.get("closeTs", 0)))
+        if float(latest.get("profitUsd", 0.0)) >= 0.0:
+            return None
+        close_ts = int(latest.get("closeTs", 0))
+        if close_ts <= 0:
+            return None
+        until_dt = datetime.fromtimestamp(close_ts, tz=timezone.utc) + timedelta(minutes=cooldown_min)
+        return until_dt if now_utc < until_dt else None
+
+    def _select_best_signal(
+        self,
+        candidates: list[dict[str, Any]],
+        m15_consensus: dict[str, Any],
+        ltf_in_cooldown: bool,
+    ) -> dict[str, Any] | None:
+        """Policy D all-slot selector: enforce conf>=70, M15 consensus + cooldown on M1/M5, rank by score."""
+        boss_side = str(m15_consensus.get("side", "NEUTRAL"))
+        ranked: list[tuple[int, dict[str, Any]]] = []
+        for cand in candidates:
+            conf = int(cand.get("confidence", 0))
+            if conf < self.bot_config.min_confidence:
+                continue
+            tf = str(cand.get("timeframe", ""))
+            side = str(cand.get("side", ""))
+            strat = str(cand.get("strategy", ""))
+            if tf in ("M1", "M5"):
+                if ltf_in_cooldown:
+                    continue
+                if self.bot_config.require_m15_consensus_for_ltf and side != boss_side:
+                    continue
+            score = conf + TF_SCORE_WEIGHT.get(tf, 0) + ENGINE_SCORE_WEIGHT.get(strat, 0)
+            ranked.append((score, cand))
+
+        if not ranked:
+            return None
+        ranked.sort(key=lambda item: item[0], reverse=True)
+        best_score, best_cand = ranked[0]
+        return {
+            **best_cand,
+            "score": best_score,
+            "candidatesCount": len(candidates),
+            "m15Consensus": boss_side,
+        }
+
     def step(self, now_utc: datetime | None = None) -> dict[str, Any]:
         """Run one poll cycle: sync MT5 state, enforce $100 drawdown, day-trade & macro/shock guards."""
         now = now_utc if now_utc is not None else datetime.now(tz=timezone.utc)
@@ -454,15 +598,22 @@ class DemoLiveTrader:
         elif not guard_status["blocked"]:
             self._last_guard_reason = None
 
-        # Evaluate slots in priority order when flat, not halted, inside session, and guards clear
+        m15_consensus = self._get_m15_consensus()
+        ltf_cooldown_until = self._compute_ltf_cooldown_until(closed_deals, now)
+        ltf_in_cooldown = ltf_cooldown_until is not None
+
+        # Policy D: evaluate ALL slots whose candle closed and pick the single highest-scoring trade
         entry_allowed = self._is_entry_window_open(now) and not bool(guard_status["blocked"])
         if self.halted_reason is None and entry_allowed and len(positions) < self.bot_config.max_open_positions:
+            candidates: list[dict[str, Any]] = []
             for slot in self.bot_config.slots:
                 sig = self._evaluate_slot(slot)
                 if sig is not None:
-                    self._place_demo_order(sig)
-                    positions = self._get_bot_positions()
-                    break
+                    candidates.append(sig)
+            best_sig = self._select_best_signal(candidates, m15_consensus, ltf_in_cooldown)
+            if best_sig is not None:
+                self._place_demo_order(best_sig)
+                positions = self._get_bot_positions()
         else:
             # Advance bar trackers without trading while in a position, outside session, or guard-paused
             for slot in self.bot_config.slots:
@@ -526,6 +677,16 @@ class DemoLiveTrader:
             "bid": float(tick.bid) if tick is not None else None,
             "ask": float(tick.ask) if tick is not None else None,
             "guardStatus": guard_status,
+            "selectorStatus": {
+                "policy": "POLICY_D",
+                "minConfidence": self.bot_config.min_confidence,
+                "m15Consensus": m15_consensus["side"],
+                "m15Adx": m15_consensus["adx"],
+                "m15EmaBias": m15_consensus["emaBias"],
+                "m15StTrend": m15_consensus["stTrend"],
+                "ltfPaused": ltf_in_cooldown,
+                "ltfCooldownUntilUtc": ltf_cooldown_until.isoformat() if ltf_cooldown_until is not None else None,
+            },
             "slots": [asdict(s) for s in self.bot_config.slots],
             "openPositions": open_pos_list,
             "closedDeals": closed_deals[-20:],
