@@ -34,7 +34,7 @@ const SLOT_SHORT_LABELS: Record<string, string> = {
 
 function formatSlotsBadge(slots?: LiveBotSlot[]): string {
   if (!slots || slots.length === 0) {
-    return "M15 CCI · M15 VWAP · M5 Alligator · M1 Stoch (2×SL / 4×TP)";
+    return "M15 CCI · M5 Alligator · M1 Stoch (2×SL / 4×TP)";
   }
   const list = slots
     .map((s) => `${s.timeframe} ${SLOT_SHORT_LABELS[s.strategy] ?? s.strategy}`)
