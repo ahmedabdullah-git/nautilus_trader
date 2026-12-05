@@ -72,7 +72,15 @@ def test_build_signal_chart_writes_html(tmp_path: Path) -> None:
 
 def test_kama_hma_and_ichimoku_strategies_run() -> None:
     df = _make_sine_bars(260)
-    for strat in ("kama_hma", "ichimoku_tenkan", "vwap_pullback"):
+    for strat in (
+        "kama_hma",
+        "ichimoku_tenkan",
+        "vwap_pullback",
+        "stoch_pullback",
+        "cci_hook",
+        "vidya_macd",
+        "donchian_vhf",
+    ):
         summary = backtrack_signals(df, symbol="XAUUSDm", timeframe="M1", params=SignalParams(strategy=strat))
         assert summary.bars_analyzed == 260
         assert summary.latest_signal in ("BUY", "SELL", "HOLD")

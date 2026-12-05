@@ -25,6 +25,13 @@ from exness_mt5.signal_strategy import (
 
 
 _STRATEGY_LABELS: dict[str, str] = {
+    "stoch_pu": "Stoch Pullback",
+    "stoch_pullback": "Stoch Pullback",
+    "cci_hook": "CCI Hook",
+    "vidya_ma": "VIDYA + MACD",
+    "vidya_macd": "VIDYA + MACD",
+    "donchian": "Donchian + VHF",
+    "donchian_vhf": "Donchian + VHF",
     "vwap_pul": "VWAP Pullback",
     "vwap_pullback": "VWAP Pullback",
     "ichimoku": "Ichimoku Tenkan",

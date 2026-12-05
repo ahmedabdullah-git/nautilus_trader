@@ -49,6 +49,10 @@ export type StrategyMode =
   | "kama_hma"
   | "ichimoku_tenkan"
   | "vwap_pullback"
+  | "stoch_pullback"
+  | "cci_hook"
+  | "vidya_macd"
+  | "donchian_vhf"
   | "trend"
   | "mean_reversion"
   | "hurst_auto";
@@ -195,6 +199,14 @@ export interface LiveBotHistoryTrade {
   magic: number;
 }
 
+export interface LiveBotSlot {
+  timeframe: string;
+  strategy: string;
+  sl_atr_mult: number;
+  tp_atr_mult: number;
+  bars?: number;
+}
+
 export interface LiveBotStatus {
   status: "RUNNING" | "HALTED" | "STOPPED";
   haltedReason?: string | null;
@@ -204,6 +216,7 @@ export interface LiveBotStatus {
   lotSize?: number;
   leverage?: number | null;
   riskReward?: string;
+  slots?: LiveBotSlot[];
   allocatedEquityUsd?: number;
   realizedPnlUsd?: number;
   realizedPnlPct?: number;
