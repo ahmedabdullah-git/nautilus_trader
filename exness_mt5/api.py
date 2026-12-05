@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
 from exness_mt5.config import ExnessMT5Config
@@ -77,6 +79,85 @@ class _MT5LiveBridge:
                 raise RuntimeError(f"MT5 initialize failed: {mt5.last_error()}")
             self._initialized = True
         return mt5
+
+    def get_live_snapshot(self, symbol: str, timeframe: str) -> dict[str, Any]:
+        """Return ultra-fast live tick, forming candle, account, and live bot position PnL directly from MT5."""
+        tf_key = timeframe.upper()
+        with self._lock:
+            mt5 = self._ensure_connected_locked()
+            mt5.symbol_select(symbol, True)
+            mt5_tf = getattr(mt5, MT5_TIMEFRAMES.get(tf_key, "TIMEFRAME_M15"))
+            live_rates = mt5.copy_rates_from_pos(symbol, mt5_tf, 0, 1)
+            tick = mt5.symbol_info_tick(symbol)
+            acct = mt5.account_info()
+            raw_pos = mt5.positions_get() or ()
+
+        candle = None
+        if live_rates is not None and len(live_rates) > 0:
+            r = live_rates[0]
+            candle = {
+                "time": int(r["time"]),
+                "open": float(r["open"]),
+                "high": float(r["high"]),
+                "low": float(r["low"]),
+                "close": float(r["close"]),
+                "volume": int(r["tick_volume"]),
+            }
+
+        tick_payload = None
+        if tick is not None:
+            bid = float(tick.bid)
+            ask = float(tick.ask)
+            tick_payload = {
+                "bid": bid,
+                "ask": ask,
+                "spread": round(ask - bid, 5),
+                "time": int(tick.time),
+                "timeMsc": int(getattr(tick, "time_msc", int(tick.time) * 1000)),
+            }
+
+        bot_positions = []
+        floating_usd = 0.0
+        for p in raw_pos:
+            if int(getattr(p, "magic", 0)) == 20260002:
+                prof = float(getattr(p, "profit", 0.0))
+                floating_usd += prof
+                bot_positions.append(
+                    {
+                        "ticket": int(p.ticket),
+                        "symbol": str(p.symbol),
+                        "side": "BUY" if int(p.type) == getattr(mt5, "POSITION_TYPE_BUY", 0) else "SELL",
+                        "volume": float(p.volume),
+                        "priceOpen": float(p.price_open),
+                        "sl": float(getattr(p, "sl", 0.0)),
+                        "tp": float(getattr(p, "tp", 0.0)),
+                        "profitUsd": round(prof, 4),
+                        "comment": str(getattr(p, "comment", "")),
+                    }
+                )
+
+        acct_payload = None
+        if acct is not None:
+            acct_payload = {
+                "login": int(acct.login),
+                "server": str(acct.server),
+                "currency": str(acct.currency),
+                "balance": float(acct.balance),
+                "equity": float(acct.equity),
+                "marginFree": float(acct.margin_free),
+                "leverage": int(acct.leverage),
+            }
+
+        return {
+            "symbol": symbol,
+            "timeframe": tf_key,
+            "serverTimeMs": int(time.time() * 1000),
+            "tick": tick_payload,
+            "liveCandle": candle,
+            "account": acct_payload,
+            "openPositions": bot_positions,
+            "floatingPnlUsd": round(floating_usd, 4),
+        }
 
     def get_account(self) -> dict[str, Any]:
         with self._lock:
@@ -455,7 +536,43 @@ def create_app(
             data = json.loads(state_file.read_text(encoding="utf-8"))
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"Failed to read bot state: {exc}") from exc
+
+        # Enrich with live MT5 tick, leverage, and open position PnL (zero file lag)
+        try:
+            sym = str(data.get("symbol", "BTCUSDm"))
+            snap = bridge.get_live_snapshot(sym, "M1")
+            if snap["tick"] is not None:
+                data["bid"] = snap["tick"]["bid"]
+                data["ask"] = snap["tick"]["ask"]
+            if snap["account"] is not None:
+                data["leverage"] = snap["account"]["leverage"]
+            data["openPositions"] = snap["openPositions"]
+            data["floatingPnlUsd"] = snap["floatingPnlUsd"]
+            realized = float(data.get("realizedPnlUsd", 0.0))
+            total = realized + float(snap["floatingPnlUsd"])
+            data["totalPnlUsd"] = round(total, 4)
+            data["allocatedEquityUsd"] = round(float(data.get("budgetUsd", 100.0)) + total, 2)
+            data["updatedAt"] = datetime.now(tz=timezone.utc).isoformat()
+        except Exception:
+            pass
         return data
+
+    @app.websocket("/ws/live")
+    async def ws_live(
+        websocket: WebSocket,
+        symbol: str = "BTCUSDm",
+        timeframe: str = "M15",
+    ) -> None:
+        await websocket.accept()
+        try:
+            while True:
+                snap = await asyncio.to_thread(bridge.get_live_snapshot, symbol, timeframe)
+                await websocket.send_json(snap)
+                await asyncio.sleep(0.25)
+        except WebSocketDisconnect:
+            return
+        except Exception:
+            await websocket.close()
 
     return app
 

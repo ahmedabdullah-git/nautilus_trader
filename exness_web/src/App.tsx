@@ -9,7 +9,7 @@ import {
   TrendingDown,
   TrendingUp,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { GoldTimeframeMatrix } from "@/components/GoldTimeframeMatrix";
 import { LiveBotCard } from "@/components/LiveBotCard";
 import { LiveChart } from "@/components/LiveChart";
@@ -25,7 +25,24 @@ import {
   SUPPORTED_PAIRS,
   type SupportedSymbol,
 } from "@/lib/api";
-import type { StrategyFormValues } from "@/types";
+import type {
+  AccountSummary,
+  CandlePoint,
+  LiveBotPosition,
+  LiveTick,
+  StrategyFormValues,
+} from "@/types";
+
+interface LiveWsSnapshot {
+  symbol: string;
+  timeframe: string;
+  serverTimeMs: number;
+  tick: LiveTick | null;
+  liveCandle: CandlePoint | null;
+  account: AccountSummary | null;
+  openPositions: LiveBotPosition[];
+  floatingPnlUsd: number;
+}
 
 const TIMEFRAMES = ["M1", "M5", "M15", "M30", "H1", "H4"];
 
@@ -38,8 +55,50 @@ export function App() {
   });
   const [showStructure, setShowStructure] = useState(true);
   const [livePolling, setLivePolling] = useState(true);
+  const [wsSnap, setWsSnap] = useState<LiveWsSnapshot | null>(null);
+  const [wsConnected, setWsConnected] = useState(false);
 
   const pairMeta = SUPPORTED_PAIRS.find((p) => p.symbol === symbol) ?? SUPPORTED_PAIRS[0];
+
+  useEffect(() => {
+    if (!livePolling) {
+      setWsConnected(false);
+      return;
+    }
+    const proto = window.location.protocol === "https:" ? "wss" : "ws";
+    const url = `${proto}://${window.location.host}/ws/live?symbol=${encodeURIComponent(symbol)}&timeframe=${encodeURIComponent(timeframe)}`;
+    let closed = false;
+    let ws: WebSocket | null = null;
+    let retryTimer: number | null = null;
+
+    const connect = () => {
+      if (closed) return;
+      ws = new WebSocket(url);
+      ws.onopen = () => setWsConnected(true);
+      ws.onmessage = (evt) => {
+        try {
+          const parsed = JSON.parse(String(evt.data)) as LiveWsSnapshot;
+          setWsSnap(parsed);
+        } catch {
+          // ignore malformed frame
+        }
+      };
+      ws.onclose = () => {
+        setWsConnected(false);
+        if (!closed) {
+          retryTimer = window.setTimeout(connect, 1000);
+        }
+      };
+      ws.onerror = () => ws?.close();
+    };
+
+    connect();
+    return () => {
+      closed = true;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+      ws?.close();
+    };
+  }, [symbol, timeframe, livePolling]);
 
   const chartQuery = useQuery({
     queryKey: ["market-chart", symbol, timeframe, params],
@@ -64,9 +123,35 @@ export function App() {
 
   const data = chartQuery.data ?? null;
   const overviewItems = overviewQuery.data?.items ?? [];
-  const lastUpdated = chartQuery.dataUpdatedAt
-    ? new Date(chartQuery.dataUpdatedAt).toLocaleTimeString()
-    : "--";
+  const activeWsSnap =
+    wsSnap && wsSnap.symbol === symbol && wsSnap.timeframe === timeframe ? wsSnap : null;
+  const liveTick = activeWsSnap?.tick ?? data?.tick ?? null;
+  const liveAccount = activeWsSnap?.account ?? data?.account ?? null;
+  const mergedBot = botQuery.data
+    ? {
+        ...botQuery.data,
+        openPositions: wsSnap ? wsSnap.openPositions : botQuery.data.openPositions,
+        floatingPnlUsd: wsSnap ? wsSnap.floatingPnlUsd : botQuery.data.floatingPnlUsd,
+        totalPnlUsd: wsSnap
+          ? Number(((botQuery.data.realizedPnlUsd ?? 0) + wsSnap.floatingPnlUsd).toFixed(4))
+          : botQuery.data.totalPnlUsd,
+        allocatedEquityUsd: wsSnap
+          ? Number(
+              (
+                (botQuery.data.budgetUsd ?? 100) +
+                (botQuery.data.realizedPnlUsd ?? 0) +
+                wsSnap.floatingPnlUsd
+              ).toFixed(2),
+            )
+          : botQuery.data.allocatedEquityUsd,
+      }
+    : null;
+  const liveOpenPosition = mergedBot?.openPositions?.[0] ?? null;
+  const lastUpdated = activeWsSnap
+    ? new Date(activeWsSnap.serverTimeMs).toLocaleTimeString()
+    : chartQuery.dataUpdatedAt
+      ? new Date(chartQuery.dataUpdatedAt).toLocaleTimeString()
+      : "--";
 
   return (
     <div className="mx-auto flex max-w-[1560px] flex-col gap-3 p-4">
@@ -100,15 +185,15 @@ export function App() {
               ))}
             </div>
 
-            {data?.account && (
+            {liveAccount && (
               <Badge variant="secondary" className="font-mono">
-                #{data.account.login} · {data.account.server} · ${data.account.equity.toFixed(2)}{" "}
-                {data.account.currency}
+                #{liveAccount.login} · {liveAccount.server} · ${liveAccount.equity.toFixed(2)}{" "}
+                {liveAccount.currency}
               </Badge>
             )}
-            {data?.tick && (
+            {liveTick && (
               <Badge variant="gold" className="font-mono">
-                BID {data.tick.bid.toFixed(2)} / ASK {data.tick.ask.toFixed(2)}
+                BID {liveTick.bid.toFixed(2)} / ASK {liveTick.ask.toFixed(2)}
               </Badge>
             )}
           </div>
@@ -144,7 +229,7 @@ export function App() {
               onClick={() => setLivePolling((prev) => !prev)}
             >
               {livePolling ? <Play className="h-3 w-3" /> : <Pause className="h-3 w-3" />}
-              {livePolling ? "LIVE 2s" : "PAUSED"}
+              {livePolling ? (wsConnected ? "WS 250ms" : "LIVE 2s") : "PAUSED"}
             </Button>
 
             <Button
@@ -173,7 +258,7 @@ export function App() {
         />
 
         <div className="flex min-w-0 flex-col gap-3">
-          <LiveBotCard bot={botQuery.data ?? null} />
+          <LiveBotCard bot={mergedBot} />
 
           <StrategyForm values={params} onApply={setParams} />
 
@@ -285,7 +370,12 @@ export function App() {
 
           <Card>
             <CardContent className="p-2">
-              <LiveChart data={data} showStructure={showStructure} />
+              <LiveChart
+                data={data}
+                liveCandle={activeWsSnap?.liveCandle ?? null}
+                openPosition={liveOpenPosition}
+                showStructure={showStructure}
+              />
             </CardContent>
           </Card>
 
