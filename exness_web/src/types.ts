@@ -134,6 +134,7 @@ export interface GoldOverviewPayload {
 export interface StrategyFormValues {
   strategy: StrategyMode;
   useFilters: boolean;
+  sessionOnly: boolean;
   fastEma: number;
   slowEma: number;
   supertrendMult: number;

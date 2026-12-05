@@ -15,6 +15,7 @@ export async function fetchGoldChart(
     supertrend_mult: String(params.supertrendMult),
     strategy: params.strategy,
     use_filters: String(params.useFilters),
+    session_only: String(params.sessionOnly),
   });
   const res = await fetch(`/api/chart?${query.toString()}`);
   if (!res.ok) {
@@ -33,6 +34,7 @@ export async function fetchGoldOverview(params: StrategyFormValues): Promise<Gol
     supertrend_mult: String(params.supertrendMult),
     strategy: params.strategy,
     use_filters: String(params.useFilters),
+    session_only: String(params.sessionOnly),
   });
   const res = await fetch(`/api/gold/overview?${query.toString()}`);
   if (!res.ok) {
