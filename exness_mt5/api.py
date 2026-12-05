@@ -722,6 +722,18 @@ def create_app(
 
     @app.get("/api/bot/status")
     def bot_status() -> dict[str, Any]:
+        binance_state_file = Path("logs") / "binance_live_bot.json"
+        if binance_state_file.is_file():
+            try:
+                bdata = json.loads(binance_state_file.read_text(encoding="utf-8"))
+                updated_raw = str(bdata.get("updatedAt", ""))
+                if updated_raw:
+                    age_sec = (datetime.now(tz=timezone.utc) - datetime.fromisoformat(updated_raw)).total_seconds()
+                    if age_sec <= 60.0:
+                        return bdata
+            except Exception:
+                pass
+
         state_file = Path("logs") / "btc_live_bot.json"
         if not state_file.is_file():
             return {"status": "STOPPED", "message": "Live Demo bot is not running."}

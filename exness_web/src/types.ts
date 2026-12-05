@@ -245,10 +245,13 @@ export interface LiveBotSelectorStatus {
 }
 
 export interface LiveBotStatus {
+  venue?: string;
   status: "RUNNING" | "HALTED" | "STOPPED";
   haltedReason?: string | null;
   symbol?: string;
   budgetUsd?: number;
+  notionalUsd?: number;
+  demoWalletBalanceUsd?: number;
   maxDrawdownUsd?: number;
   lotSize?: number;
   leverage?: number | null;

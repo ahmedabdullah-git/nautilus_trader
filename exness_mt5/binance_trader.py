@@ -1,0 +1,1040 @@
+"""Demo-only live Binance USD-M Futures BTCUSDT trader (10x Isolated, $100 margin, 1:2 RR)."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta, timezone
+import hashlib
+import hmac
+import json
+import math
+from pathlib import Path
+import time
+from typing import Any
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+import pandas as pd
+
+from exness_mt5.live_trader import (
+    DEFAULT_BTC_SLOTS,
+    ENGINE_SCORE_WEIGHT,
+    StrategySlot,
+    TF_SCORE_WEIGHT,
+)
+from exness_mt5.market_guards import MarketGuardConfig, MarketGuards
+from exness_mt5.signal_strategy import SignalParams, compute_indicators
+
+
+BINANCE_ENV_FILE = Path("exness_mt5") / "binance.env"
+BINANCE_STATE_FILE = Path("logs") / "binance_live_bot.json"
+BINANCE_EVENTS_FILE = Path("logs") / "binance_live_trades.jsonl"
+
+DEMO_BASE_URLS: dict[str, str] = {
+    "DEMO": "https://demo-fapi.binance.com",
+    "TESTNET": "https://testnet.binancefuture.com",
+}
+
+ALLOWED_DEMO_URLS: frozenset[str] = frozenset(DEMO_BASE_URLS.values())
+
+TF_TO_BINANCE_INTERVAL: dict[str, str] = {
+    "M1": "1m",
+    "M5": "5m",
+    "M15": "15m",
+    "M30": "30m",
+    "H1": "1h",
+    "H4": "4h",
+}
+
+STRATEGY_LABELS: dict[str, str] = {
+    "cci_hook": "CCI Hook",
+    "alligator_aroon_adx": "Alligator + Aroon + ADX",
+    "stoch_pullback": "Stoch Pullback",
+    "vwap_pullback": "VWAP Pullback",
+}
+
+
+def load_binance_demo_credentials(env_path: Path = BINANCE_ENV_FILE) -> tuple[str, str, str]:
+    """Load (base_url, api_key, api_secret) strictly for DEMO/TESTNET endpoints."""
+    if not env_path.is_file():
+        raise RuntimeError(f"Missing Binance Demo credentials file: {env_path}")
+    kv: dict[str, str] = {}
+    for line in env_path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        kv[k.strip()] = v.strip()
+
+    env_name = kv.get("BINANCE_ENV", "DEMO").upper()
+    if env_name not in DEMO_BASE_URLS:
+        raise RuntimeError(
+            f"SAFETY BLOCK: BINANCE_ENV={env_name!r} not allowed. Only DEMO or TESTNET permitted."
+        )
+    api_key = kv.get("BINANCE_API_KEY", "")
+    api_secret = kv.get("BINANCE_API_SECRET", "")
+    if not api_key or not api_secret:
+        raise RuntimeError("BINANCE_API_KEY and BINANCE_API_SECRET must be set in binance.env")
+    return DEMO_BASE_URLS[env_name], api_key, api_secret
+
+
+def round_step(value: float, step: float) -> float:
+    if step <= 0:
+        return value
+    decimals = max(0, -int(math.floor(math.log10(step))))
+    floored = math.floor(value / step + 1e-12) * step
+    return round(floored, decimals)
+
+
+def round_tick(price: float, tick: float) -> float:
+    if tick <= 0:
+        return round(price, 2)
+    decimals = max(0, -int(math.floor(math.log10(tick))))
+    return round(round(price / tick) * tick, decimals)
+
+
+class BinanceFuturesDemoClient:
+    """Thin signed REST client strictly locked to Binance Futures Demo / Testnet."""
+
+    def __init__(self, base_url: str, api_key: str, api_secret: str) -> None:
+        clean_url = base_url.rstrip("/")
+        if clean_url not in ALLOWED_DEMO_URLS:
+            raise RuntimeError(
+                f"SAFETY BLOCK: Refusing non-demo Binance URL {clean_url!r}. "
+                f"Allowed: {sorted(ALLOWED_DEMO_URLS)}"
+            )
+        self.base_url = clean_url
+        self.api_key = api_key
+        self.api_secret = api_secret
+        self._time_offset_ms = 0
+        self._last_time_sync = 0.0
+
+    def _sync_time(self, force: bool = False) -> None:
+        now = time.time()
+        if not force and (now - self._last_time_sync) < 300.0:
+            return
+        data = self._public_get("/fapi/v1/time")
+        srv_ms = int(data["serverTime"])
+        local_ms = int(time.time() * 1000)
+        self._time_offset_ms = srv_ms - local_ms
+        self._last_time_sync = now
+
+    def _public_get(self, path: str, params: dict[str, Any] | None = None) -> Any:
+        qs = urlencode(params) if params else ""
+        url = f"{self.base_url}{path}" + (f"?{qs}" if qs else "")
+        req = Request(url, headers={"User-Agent": "NautilusBinanceDemoBot/1.0"})
+        with urlopen(req, timeout=8.0) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def _signed_request(self, method: str, path: str, params: dict[str, Any] | None = None) -> Any:
+        self._sync_time()
+        payload = dict(params or {})
+        payload["timestamp"] = int(time.time() * 1000) + self._time_offset_ms
+        payload["recvWindow"] = 10000
+        qs = urlencode(payload)
+        sig = hmac.new(self.api_secret.encode("utf-8"), qs.encode("utf-8"), hashlib.sha256).hexdigest()
+        url = f"{self.base_url}{path}?{qs}&signature={sig}"
+        req = Request(
+            url,
+            method=method,
+            headers={
+                "X-MBX-APIKEY": self.api_key,
+                "User-Agent": "NautilusBinanceDemoBot/1.0",
+            },
+        )
+        try:
+            with urlopen(req, timeout=10.0) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"Binance {method} {path} HTTP {exc.code}: {body}") from exc
+
+    def get_exchange_filters(self, symbol: str) -> dict[str, float]:
+        info = self._public_get("/fapi/v1/exchangeInfo")
+        for sym in info.get("symbols", []):
+            if sym.get("symbol") == symbol:
+                out = {"tickSize": 0.1, "stepSize": 0.0001, "minQty": 0.0001, "minNotional": 50.0}
+                for flt in sym.get("filters", []):
+                    ft = flt.get("filterType")
+                    if ft == "PRICE_FILTER":
+                        out["tickSize"] = float(flt.get("tickSize", 0.1))
+                    elif ft == "LOT_SIZE":
+                        out["stepSize"] = float(flt.get("stepSize", 0.0001))
+                        out["minQty"] = float(flt.get("minQty", 0.0001))
+                    elif ft == "MIN_NOTIONAL":
+                        out["minNotional"] = float(flt.get("notional", 50.0))
+                return out
+        return {"tickSize": 0.1, "stepSize": 0.0001, "minQty": 0.0001, "minNotional": 50.0}
+
+    def configure_margin_and_leverage(self, symbol: str, leverage: int, margin_type: str = "ISOLATED") -> None:
+        try:
+            self._signed_request("POST", "/fapi/v1/marginType", {"symbol": symbol, "marginType": margin_type})
+        except RuntimeError as exc:
+            if "-4046" not in str(exc):  # -4046 = No need to change margin type
+                raise
+        self._signed_request("POST", "/fapi/v1/leverage", {"symbol": symbol, "leverage": int(leverage)})
+
+    def get_book_ticker(self, symbol: str) -> dict[str, float]:
+        data = self._public_get("/fapi/v1/ticker/bookTicker", {"symbol": symbol})
+        bid = float(data["bidPrice"])
+        ask = float(data["askPrice"])
+        return {"bid": bid, "ask": ask, "spread": max(0.0, ask - bid)}
+
+    def get_closed_klines(self, symbol: str, interval: str, limit: int = 260) -> pd.DataFrame:
+        raw = self._public_get("/fapi/v1/klines", {"symbol": symbol, "interval": interval, "limit": limit + 1})
+        if not raw or len(raw) < 2:
+            return pd.DataFrame()
+        # Drop currently-forming candle so indicators only read closed candles (zero repainting)
+        closed = raw[:-1]
+        rows = [
+            {
+                "time": int(k[0]) // 1000,
+                "open": float(k[1]),
+                "high": float(k[2]),
+                "low": float(k[3]),
+                "close": float(k[4]),
+                "tick_volume": float(k[5]),
+                "time_str": datetime.fromtimestamp(int(k[0]) // 1000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M"),
+            }
+            for k in closed
+        ]
+        return pd.DataFrame(rows)
+
+    def get_account(self) -> dict[str, Any]:
+        return self._signed_request("GET", "/fapi/v2/account")
+
+    def get_position(self, symbol: str) -> dict[str, Any] | None:
+        rows = self._signed_request("GET", "/fapi/v2/positionRisk", {"symbol": symbol})
+        for row in rows:
+            if row.get("symbol") == symbol:
+                amt = float(row.get("positionAmt", 0.0))
+                if abs(amt) > 1e-9:
+                    return {
+                        "symbol": symbol,
+                        "side": "BUY" if amt > 0 else "SELL",
+                        "qty": abs(amt),
+                        "entryPrice": float(row.get("entryPrice", 0.0)),
+                        "markPrice": float(row.get("markPrice", 0.0)),
+                        "profitUsd": float(row.get("unRealizedProfit", 0.0)),
+                        "leverage": int(float(row.get("leverage", 10))),
+                        "isolatedMargin": float(row.get("isolatedMargin", 0.0)),
+                        "updateTimeMs": int(row.get("updateTime", 0)),
+                    }
+        return None
+
+    def get_open_orders(self, symbol: str) -> list[dict[str, Any]]:
+        return list(self._signed_request("GET", "/fapi/v1/openOrders", {"symbol": symbol}))
+
+    def cancel_all_open_orders(self, symbol: str) -> None:
+        try:
+            self._signed_request("DELETE", "/fapi/v1/allOpenOrders", {"symbol": symbol})
+        except Exception:
+            pass
+        try:
+            self._signed_request("DELETE", "/fapi/v1/algoOpenOrders", {"symbol": symbol})
+        except Exception:
+            pass
+
+    def get_user_trades(self, symbol: str, start_time_ms: int) -> list[dict[str, Any]]:
+        return list(
+            self._signed_request(
+                "GET",
+                "/fapi/v1/userTrades",
+                {"symbol": symbol, "startTime": start_time_ms, "limit": 200},
+            )
+        )
+
+    def place_order(self, params: dict[str, Any]) -> dict[str, Any]:
+        return self._signed_request("POST", "/fapi/v1/order", params)
+
+    def place_stop_loss_order(self, symbol: str, close_side: str, stop_price: float, qty: float) -> dict[str, Any]:
+        """Place broker-side SL order; falls back to /fapi/v1/algoOrder if Binance requires conditional algo endpoint."""
+        try:
+            return self._signed_request(
+                "POST",
+                "/fapi/v1/order",
+                {
+                    "symbol": symbol,
+                    "side": close_side,
+                    "type": "STOP_MARKET",
+                    "stopPrice": f"{stop_price}",
+                    "closePosition": "true",
+                    "workingType": "MARK_PRICE",
+                },
+            )
+        except RuntimeError as exc:
+            if "-4120" in str(exc):
+                return self._signed_request(
+                    "POST",
+                    "/fapi/v1/algoOrder",
+                    {
+                        "algoType": "CONDITIONAL",
+                        "symbol": symbol,
+                        "side": close_side,
+                        "type": "STOP_MARKET",
+                        "triggerPrice": f"{stop_price}",
+                        "quantity": f"{qty}",
+                        "reduceOnly": "true",
+                        "workingType": "MARK_PRICE",
+                    },
+                )
+            raise
+
+    def get_order(self, symbol: str, order_id: int) -> dict[str, Any]:
+        return self._signed_request("GET", "/fapi/v1/order", {"symbol": symbol, "orderId": order_id})
+
+    def cancel_order(self, symbol: str, order_id: int) -> dict[str, Any]:
+        return self._signed_request("DELETE", "/fapi/v1/order", {"symbol": symbol, "orderId": order_id})
+
+
+@dataclass(frozen=True)
+class BinanceBotConfig:
+    """Configuration for the Binance USD-M Futures Demo bot ($100 margin x 10x = $1,000 pos, 1:2 RR)."""
+
+    symbol: str = "BTCUSDT"
+    margin_usd: float = 100.0
+    leverage: int = 10
+    margin_type: str = "ISOLATED"
+    max_drawdown_usd: float = 100.0
+    poll_seconds: float = 2.0
+    weekday_only: bool = False  # 24/7 by default on Demo for immediate weekend testing
+    min_confidence: int = 70
+    m15_boss_adx_min: float = 20.0
+    require_m15_consensus_for_ltf: bool = True
+    require_htf_macro_gate: bool = True
+    ltf_loss_cooldown_minutes: int = 90
+    exit_on_m15_ema200_breach: bool = True
+    prefer_maker_entry: bool = True
+    maker_wait_seconds: float = 2.5
+    slots: tuple[StrategySlot, ...] = DEFAULT_BTC_SLOTS
+    guards: MarketGuardConfig = MarketGuardConfig(max_spread_price=25.0)
+
+
+class BinanceDemoLiveTrader:
+    """Executes POLICY_D_MACRO + Rule 4c + Market Guards on Binance USD-M Futures Demo."""
+
+    def __init__(
+        self,
+        client: BinanceFuturesDemoClient,
+        bot_config: BinanceBotConfig | None = None,
+        state_path: Path = BINANCE_STATE_FILE,
+        events_path: Path = BINANCE_EVENTS_FILE,
+        market_guards: MarketGuards | None = None,
+    ) -> None:
+        self.client = client
+        self.bot_config = bot_config if bot_config is not None else BinanceBotConfig()
+        self.state_path = state_path
+        self.events_path = events_path
+        self.market_guards = (
+            market_guards
+            if market_guards is not None
+            else MarketGuards(self.bot_config.symbol, self.bot_config.guards)
+        )
+        self.started_at_iso = datetime.now(tz=timezone.utc).isoformat()
+        self.started_at_ms = int(time.time() * 1000)
+        self.recent_events: list[dict[str, Any]] = []
+        self.active_trade_meta: dict[str, Any] | None = None
+        if self.state_path.is_file():
+            try:
+                prev = json.loads(self.state_path.read_text(encoding="utf-8"))
+                prev_iso = prev.get("startedAt")
+                if isinstance(prev_iso, str) and prev_iso:
+                    self.started_at_iso = prev_iso
+                    self.started_at_ms = int(datetime.fromisoformat(prev_iso).timestamp() * 1000)
+                if isinstance(prev.get("recentEvents"), list):
+                    self.recent_events = prev["recentEvents"][-25:]
+                if isinstance(prev.get("activeTradeMeta"), dict):
+                    self.active_trade_meta = prev["activeTradeMeta"]
+            except Exception:
+                pass
+
+        self.filters: dict[str, float] = {
+            "tickSize": 0.1,
+            "stepSize": 0.0001,
+            "minQty": 0.0001,
+            "minNotional": 50.0,
+        }
+        self.last_bar_time: dict[str, int] = {}
+        self.halted_reason: str | None = None
+        self._last_guard_reason: str | None = None
+        self._m15_cache_bar_ts: int | None = None
+        self._m15_cache_consensus: dict[str, Any] = {
+            "side": "NEUTRAL",
+            "adx": None,
+            "emaBias": "NEUTRAL",
+            "stTrend": "NEUTRAL",
+            "close": None,
+            "ema200": None,
+            "barCloseTs": 0,
+        }
+        self._htf_cache_bar_ts: int | None = None
+        self._htf_cache_macro: dict[str, Any] = {
+            "side": "ANY",
+            "h1Bias": "NEUTRAL",
+            "h4Bias": "NEUTRAL",
+        }
+        self._kline_cache: dict[str, tuple[float, pd.DataFrame]] = {}
+
+    def connect(self) -> None:
+        self.filters = self.client.get_exchange_filters(self.bot_config.symbol)
+        self.client.configure_margin_and_leverage(
+            self.bot_config.symbol,
+            self.bot_config.leverage,
+            self.bot_config.margin_type,
+        )
+
+    def _log_event(self, event: dict[str, Any]) -> None:
+        record = {"ts": datetime.now(tz=timezone.utc).isoformat(), **event}
+        self.recent_events.append(record)
+        self.recent_events = self.recent_events[-30:]
+        self.events_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.events_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record) + "\n")
+
+    def _get_klines_cached(self, tf: str, limit: int = 260, ttl_sec: float = 8.0) -> pd.DataFrame:
+        now = time.time()
+        cached = self._kline_cache.get(tf)
+        if cached is not None and (now - cached[0]) < ttl_sec:
+            return cached[1]
+        df = self.client.get_closed_klines(self.bot_config.symbol, TF_TO_BINANCE_INTERVAL[tf], limit=limit)
+        if not df.empty:
+            self._kline_cache[tf] = (now, df)
+        return df
+
+    def compute_order_qty(self, price: float) -> float:
+        notional = self.bot_config.margin_usd * self.bot_config.leverage
+        if price <= 0 or notional < self.filters["minNotional"]:
+            raise ValueError(f"Invalid notional ${notional:.2f} or price {price}")
+        qty = round_step(notional / price, self.filters["stepSize"])
+        if qty < self.filters["minQty"]:
+            raise ValueError(f"Computed qty {qty} < minQty {self.filters['minQty']}")
+        return qty
+
+    def _get_m15_consensus(self) -> dict[str, Any]:
+        df = self._get_klines_cached("M15", limit=260, ttl_sec=15.0)
+        if df.empty or len(df) < 85:
+            return self._m15_cache_consensus
+        latest_ts = int(df["time"].iloc[-1])
+        if self._m15_cache_bar_ts == latest_ts:
+            return self._m15_cache_consensus
+        enr = compute_indicators(df, SignalParams(strategy="cci_hook"))
+        last = enr.iloc[-1]
+        close = float(last["close"])
+        ema50 = float(last["ema_50"])
+        ema200 = float(last["ema_200"])
+        st = int(last["st_trend"])
+        adx = round(float(last["adx"]), 1)
+        ema_bias = (
+            "BUY"
+            if (ema50 > ema200 and close > ema200)
+            else ("SELL" if (ema50 < ema200 and close < ema200) else "NEUTRAL")
+        )
+        st_bias = "BUY" if st == 1 else ("SELL" if st == -1 else "NEUTRAL")
+        side = ema_bias if (ema_bias in ("BUY", "SELL") and ema_bias == st_bias and adx >= self.bot_config.m15_boss_adx_min) else "NEUTRAL"
+        self._m15_cache_bar_ts = latest_ts
+        self._m15_cache_consensus = {
+            "side": side,
+            "adx": adx,
+            "emaBias": ema_bias,
+            "stTrend": st_bias,
+            "close": round(close, 2),
+            "ema200": round(ema200, 2),
+            "barCloseTs": latest_ts + 900,
+        }
+        return self._m15_cache_consensus
+
+    def _get_htf_macro_bias(self) -> dict[str, Any]:
+        h1_df = self._get_klines_cached("H1", limit=260, ttl_sec=60.0)
+        if h1_df.empty or len(h1_df) < 85:
+            return self._htf_cache_macro
+        latest_h1_ts = int(h1_df["time"].iloc[-1])
+        if self._htf_cache_bar_ts == latest_h1_ts:
+            return self._htf_cache_macro
+        h4_df = self._get_klines_cached("H4", limit=260, ttl_sec=120.0)
+        if h4_df.empty or len(h4_df) < 85:
+            return self._htf_cache_macro
+
+        def _ema_close(frame: pd.DataFrame) -> tuple[float, float, float]:
+            c = frame["close"].astype(float)
+            return (
+                float(c.iloc[-1]),
+                float(c.ewm(span=50, adjust=False).mean().iloc[-1]),
+                float(c.ewm(span=200, adjust=False).mean().iloc[-1]),
+            )
+
+        h1_c, h1_e50, h1_e200 = _ema_close(h1_df)
+        h4_c, _h4_e50, h4_e200 = _ema_close(h4_df)
+        h1_bias = "BUY" if (h1_e50 > h1_e200 and h1_c > h1_e200) else ("SELL" if (h1_e50 < h1_e200 and h1_c < h1_e200) else "NEUTRAL")
+        h4_bias = "BUY" if h4_c > h4_e200 else ("SELL" if h4_c < h4_e200 else "NEUTRAL")
+        side = h1_bias if (h1_bias in ("BUY", "SELL") and h1_bias == h4_bias) else "NEUTRAL"
+        self._htf_cache_bar_ts = latest_h1_ts
+        self._htf_cache_macro = {"side": side, "h1Bias": h1_bias, "h4Bias": h4_bias}
+        return self._htf_cache_macro
+
+    def _latest_bar_atr_ratio(self) -> float | None:
+        df = self._get_klines_cached("M5", limit=260, ttl_sec=10.0)
+        if df.empty or len(df) < 16:
+            return None
+        sub = df.tail(25)
+        high = sub["high"].astype(float)
+        low = sub["low"].astype(float)
+        close = sub["close"].astype(float)
+        prev_close = close.shift(1)
+        tr = pd.concat([high - low, (high - prev_close).abs(), (low - prev_close).abs()], axis=1).max(axis=1)
+        prior_atr = float(tr.iloc[:-1].ewm(alpha=1.0 / 14.0, adjust=False).mean().iloc[-1])
+        if prior_atr <= 0:
+            return None
+        return float(high.iloc[-1] - low.iloc[-1]) / prior_atr
+
+    def _evaluate_slot(self, slot: StrategySlot) -> dict[str, Any] | None:
+        ttl = 4.0 if slot.timeframe == "M1" else (10.0 if slot.timeframe == "M5" else 15.0)
+        df = self._get_klines_cached(slot.timeframe, limit=slot.bars, ttl_sec=ttl)
+        if df.empty or len(df) < 85:
+            return None
+        latest_ts = int(df["time"].iloc[-1])
+        slot_key = f"{slot.timeframe}:{slot.strategy}"
+        if self.last_bar_time.get(slot_key) == latest_ts:
+            return None
+        self.last_bar_time[slot_key] = latest_ts
+
+        params = SignalParams(strategy=slot.strategy, sl_atr_mult=slot.sl_atr_mult, tp1_atr_mult=slot.tp_atr_mult)
+        enr = compute_indicators(df, params)
+        last = enr.iloc[-1]
+        sig = str(last["signal"])
+        if sig not in ("BUY", "SELL"):
+            return None
+        atr = float(last["atr"])
+        if atr <= 0:
+            return None
+        return {
+            "slot": slot_key,
+            "timeframe": slot.timeframe,
+            "strategy": slot.strategy,
+            "side": sig,
+            "barTime": str(last["time_str"]),
+            "atr": atr,
+            "slMult": slot.sl_atr_mult,
+            "tpMult": slot.tp_atr_mult,
+            "rsi": round(float(last["rsi"]), 1),
+            "confidence": int(last["confidence"]),
+        }
+
+    def _select_best_signal(
+        self,
+        candidates: list[dict[str, Any]],
+        m15_consensus: dict[str, Any],
+        ltf_in_cooldown: bool,
+        htf_macro: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        boss_side = str(m15_consensus.get("side", "NEUTRAL"))
+        macro_side = str(htf_macro.get("side", "ANY"))
+        ranked: list[tuple[int, dict[str, Any]]] = []
+        for cand in candidates:
+            conf = int(cand.get("confidence", 0))
+            if conf < self.bot_config.min_confidence:
+                continue
+            tf = str(cand.get("timeframe", ""))
+            side = str(cand.get("side", ""))
+            strat = str(cand.get("strategy", ""))
+            if self.bot_config.require_htf_macro_gate and macro_side != "ANY" and side != macro_side:
+                continue
+            if tf in ("M1", "M5"):
+                if ltf_in_cooldown:
+                    continue
+                if self.bot_config.require_m15_consensus_for_ltf and side != boss_side:
+                    continue
+            score = conf + TF_SCORE_WEIGHT.get(tf, 0) + ENGINE_SCORE_WEIGHT.get(strat, 0)
+            ranked.append((score, cand))
+        if not ranked:
+            return None
+        ranked.sort(key=lambda item: item[0], reverse=True)
+        best_score, best_cand = ranked[0]
+        return {**best_cand, "score": best_score, "m15Consensus": boss_side, "htfMacro": macro_side}
+
+    def _place_entry_and_brackets(self, signal_info: dict[str, Any], tick: dict[str, float]) -> dict[str, Any]:
+        sym = self.bot_config.symbol
+        side = signal_info["side"]
+        close_side = "SELL" if side == "BUY" else "BUY"
+        entry_ref = tick["bid"] if side == "BUY" else tick["ask"]
+        qty = self.compute_order_qty(entry_ref)
+        tick_sz = self.filters["tickSize"]
+
+        filled_order: dict[str, Any] | None = None
+        order_mode = "MARKET"
+
+        # 1) Try Post-Only Maker limit entry first (0.02% fee instead of 0.05% taker)
+        if self.bot_config.prefer_maker_entry:
+            limit_px = round_tick(tick["bid"] if side == "BUY" else tick["ask"], tick_sz)
+            try:
+                lim = self.client.place_order(
+                    {
+                        "symbol": sym,
+                        "side": side,
+                        "type": "LIMIT",
+                        "timeInForce": "GTX",
+                        "quantity": f"{qty}",
+                        "price": f"{limit_px}",
+                    }
+                )
+                oid = int(lim["orderId"])
+                deadline = time.time() + self.bot_config.maker_wait_seconds
+                while time.time() < deadline:
+                    st = self.client.get_order(sym, oid)
+                    if st.get("status") == "FILLED":
+                        filled_order = st
+                        order_mode = "MAKER_LIMIT"
+                        break
+                    if st.get("status") in ("CANCELED", "EXPIRED", "REJECTED"):
+                        break
+                    time.sleep(0.4)
+                if filled_order is None:
+                    try:
+                        self.client.cancel_order(sym, oid)
+                    except Exception:
+                        st = self.client.get_order(sym, oid)
+                        if st.get("status") == "FILLED":
+                            filled_order = st
+                            order_mode = "MAKER_LIMIT"
+            except Exception:
+                pass
+
+        # 2) Fallback to MARKET if Post-Only limit did not fill in window
+        if filled_order is None:
+            filled_order = self.client.place_order(
+                {
+                    "symbol": sym,
+                    "side": side,
+                    "type": "MARKET",
+                    "quantity": f"{qty}",
+                }
+            )
+            order_mode = "MARKET"
+
+        avg_px = float(filled_order.get("avgPrice") or 0.0)
+        if avg_px <= 0:
+            avg_px = tick["ask"] if side == "BUY" else tick["bid"]
+        exec_qty = float(filled_order.get("executedQty") or qty)
+        if exec_qty <= 0:
+            exec_qty = qty
+
+        atr = float(signal_info["atr"])
+        sl_px = round_tick(avg_px - float(signal_info["slMult"]) * atr if side == "BUY" else avg_px + float(signal_info["slMult"]) * atr, tick_sz)
+        tp_px = round_tick(avg_px + float(signal_info["tpMult"]) * atr if side == "BUY" else avg_px - float(signal_info["tpMult"]) * atr, tick_sz)
+
+        # 3) Attach broker-side Reduce-Only Maker Limit TP + Mark-Price SL
+        tp_ok = False
+        sl_ok = False
+        try:
+            self.client.place_order(
+                {
+                    "symbol": sym,
+                    "side": close_side,
+                    "type": "LIMIT",
+                    "timeInForce": "GTC",
+                    "reduceOnly": "true",
+                    "quantity": f"{exec_qty}",
+                    "price": f"{tp_px}",
+                }
+            )
+            tp_ok = True
+        except Exception as exc:
+            self._log_event({"event": "BRACKET_TP_WARN", "error": str(exc)})
+
+        try:
+            self.client.place_stop_loss_order(sym, close_side, sl_px, exec_qty)
+            sl_ok = True
+        except Exception as exc:
+            self._log_event({"event": "BRACKET_SL_WARN", "error": str(exc)})
+
+        now_ts = int(time.time())
+        self.active_trade_meta = {
+            "orderId": int(filled_order.get("orderId", 0)),
+            "timeframe": signal_info["timeframe"],
+            "strategy": signal_info["strategy"],
+            "side": side,
+            "entryPrice": avg_px,
+            "sl": sl_px,
+            "tp": tp_px,
+            "qty": exec_qty,
+            "openTs": now_ts,
+            "orderMode": order_mode,
+        }
+        payload = {
+            "event": "ORDER_FILLED",
+            "venue": "BINANCE_DEMO",
+            "order": int(filled_order.get("orderId", 0)),
+            "orderMode": order_mode,
+            "price": avg_px,
+            "qty": exec_qty,
+            "notionalUsd": round(avg_px * exec_qty, 2),
+            "sl": sl_px,
+            "tp": tp_px,
+            "tpBracket": tp_ok,
+            "slBracket": sl_ok,
+            **signal_info,
+        }
+        self._log_event(payload)
+        return payload
+
+    def _close_position_now(self, pos: dict[str, Any], event_name: str, reason: str, extra: dict[str, Any] | None = None) -> None:
+        sym = self.bot_config.symbol
+        close_side = "SELL" if pos["side"] == "BUY" else "BUY"
+        self.client.cancel_all_open_orders(sym)
+        res = self.client.place_order(
+            {
+                "symbol": sym,
+                "side": close_side,
+                "type": "MARKET",
+                "reduceOnly": "true",
+                "quantity": f"{pos['qty']}",
+            }
+        )
+        payload: dict[str, Any] = {
+            "event": event_name,
+            "reason": reason,
+            "order": int(res.get("orderId", 0)),
+            "side": pos["side"],
+            "qty": pos["qty"],
+            "price": float(res.get("avgPrice") or pos["markPrice"]),
+        }
+        if extra:
+            payload.update(extra)
+        self._log_event(payload)
+        self.active_trade_meta = None
+
+    def _aggregate_closed_trades(self, user_trades: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], float, float]:
+        """Group Binance userTrades by closing orderId into clean closed trade rows with exact fees."""
+        by_order: dict[int, list[dict[str, Any]]] = {}
+        total_comm = 0.0
+        for t in user_trades:
+            total_comm += float(t.get("commission", 0.0))
+            rpnl = float(t.get("realizedPnl", 0.0))
+            if abs(rpnl) > 1e-9:
+                oid = int(t.get("orderId", 0))
+                by_order.setdefault(oid, []).append(t)
+
+        # Map recent entry metadata in chronological order for TF/strategy attribution
+        entry_events = [ev for ev in self.recent_events if ev.get("event") == "ORDER_FILLED"]
+        closed_rows: list[dict[str, Any]] = []
+        realized_net_sum = 0.0
+        budget = self.bot_config.margin_usd
+
+        for oid, fills in sorted(by_order.items(), key=lambda kv: int(kv[1][-1].get("time", 0))):
+            gross = sum(float(f.get("realizedPnl", 0.0)) for f in fills)
+            comm = sum(float(f.get("commission", 0.0)) for f in fills)
+            qty = sum(float(f.get("qty", 0.0)) for f in fills)
+            exit_px = sum(float(f.get("price", 0.0)) * float(f.get("qty", 0.0)) for f in fills) / max(qty, 1e-9)
+            close_ms = int(fills[-1].get("time", 0))
+            close_ts = close_ms // 1000
+            # Closing SELL means original trade was BUY
+            orig_side = "BUY" if str(fills[0].get("side", "")) == "SELL" else "SELL"
+            entry_px = exit_px - (gross / max(qty, 1e-9)) if orig_side == "BUY" else exit_px + (gross / max(qty, 1e-9))
+            net = gross - comm
+            realized_net_sum += net
+
+            tf_label, strat_label = "", ""
+            for ev in reversed(entry_events):
+                ev_ts = int(datetime.fromisoformat(str(ev["ts"])).timestamp())
+                if ev_ts <= close_ts + 5 and str(ev.get("side", "")) == orig_side:
+                    tf_label = str(ev.get("timeframe", ""))
+                    strat_raw = str(ev.get("strategy", ""))
+                    strat_label = STRATEGY_LABELS.get(strat_raw, strat_raw)
+                    break
+
+            closed_rows.append(
+                {
+                    "positionId": oid,
+                    "symbol": self.bot_config.symbol,
+                    "side": orig_side,
+                    "volume": round(qty, 4),
+                    "entryPrice": round(entry_px, 2),
+                    "exitPrice": round(exit_px, 2),
+                    "openTime": datetime.fromtimestamp(close_ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M"),
+                    "closeTime": datetime.fromtimestamp(close_ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M"),
+                    "closeTs": close_ts,
+                    "grossProfitUsd": round(gross, 4),
+                    "feesUsd": round(-comm, 4),
+                    "profitUsd": round(net, 4),
+                    "roiPct": round((net / budget * 100.0) if budget > 0 else 0.0, 2),
+                    "outcome": "WIN" if net > 0.01 else ("LOSS" if net < -0.01 else "BE"),
+                    "tag": f"bn-{tf_label}-{strat_label}" if tf_label else "Binance Demo",
+                    "timeframe": tf_label,
+                    "strategy": strat_label or "Binance Demo",
+                    "magic": 0,
+                }
+            )
+        closed_rows.reverse()
+        return closed_rows, realized_net_sum, total_comm
+
+    def _compute_ltf_cooldown_until(self, closed_rows: list[dict[str, Any]], now_utc: datetime) -> datetime | None:
+        cooldown_min = self.bot_config.ltf_loss_cooldown_minutes
+        if cooldown_min <= 0 or not closed_rows:
+            return None
+        ltf = [r for r in closed_rows if r.get("timeframe") in ("M1", "M5")]
+        if not ltf:
+            return None
+        latest = max(ltf, key=lambda r: int(r.get("closeTs", 0)))
+        if float(latest.get("profitUsd", 0.0)) >= 0.0:
+            return None
+        until_dt = datetime.fromtimestamp(int(latest["closeTs"]), tz=timezone.utc) + timedelta(minutes=cooldown_min)
+        return until_dt if now_utc < until_dt else None
+
+    def step(self, now_utc: datetime | None = None) -> dict[str, Any]:
+        now = now_utc if now_utc is not None else datetime.now(tz=timezone.utc)
+        sym = self.bot_config.symbol
+
+        tick = self.client.get_book_ticker(sym)
+        pos = self.client.get_position(sym)
+        m15_consensus = self._get_m15_consensus()
+
+        # If flat but leftover SL/TP bracket orders exist, cancel them cleanly
+        if pos is None:
+            if self.active_trade_meta is not None:
+                self.client.cancel_all_open_orders(sym)
+                self.active_trade_meta = None
+        else:
+            # Local failsafe SL/TP check (backs up broker brackets) + Rule 4c M15 EMA200 exit
+            meta = self.active_trade_meta or {}
+            sl_val = float(meta.get("sl") or 0.0)
+            tp_val = float(meta.get("tp") or 0.0)
+            mark = float(pos["markPrice"] or tick["bid"])
+            is_buy = pos["side"] == "BUY"
+
+            closed_now = False
+            if sl_val > 0 and ((is_buy and mark <= sl_val) or ((not is_buy) and mark >= sl_val)):
+                self._close_position_now(pos, "LOCAL_SL_EXIT", "bn-sl-failsafe")
+                closed_now = True
+            elif tp_val > 0 and ((is_buy and mark >= tp_val) or ((not is_buy) and mark <= tp_val)):
+                self._close_position_now(pos, "LOCAL_TP_EXIT", "bn-tp-failsafe")
+                closed_now = True
+            elif self.bot_config.exit_on_m15_ema200_breach:
+                m15_c = m15_consensus.get("close")
+                m15_e200 = m15_consensus.get("ema200")
+                bar_close_ts = int(m15_consensus.get("barCloseTs") or 0)
+                open_ts = int(meta.get("openTs") or (int(pos.get("updateTimeMs", 0)) // 1000))
+                if m15_c is not None and m15_e200 is not None and bar_close_ts > open_ts:
+                    if (is_buy and float(m15_c) < float(m15_e200)) or ((not is_buy) and float(m15_c) > float(m15_e200)):
+                        self._close_position_now(
+                            pos,
+                            "TREND_SHIFT_EXIT",
+                            "bn-m15-e200-exit",
+                            extra={"m15Close": float(m15_c), "m15Ema200": float(m15_e200)},
+                        )
+                        closed_now = True
+            if closed_now:
+                pos = self.client.get_position(sym)
+
+        user_trades = self.client.get_user_trades(sym, self.started_at_ms - 60000)
+        closed_rows, realized_usd, total_comm = self._aggregate_closed_trades(user_trades)
+
+        floating_usd = float(pos["profitUsd"]) if pos is not None else 0.0
+        total_pnl_usd = realized_usd + floating_usd
+        budget = self.bot_config.margin_usd
+        allocated_equity = budget + total_pnl_usd
+
+        wins = sum(1 for r in closed_rows if r["outcome"] == "WIN")
+        losses = sum(1 for r in closed_rows if r["outcome"] == "LOSS")
+        wr_pct = (wins / len(closed_rows) * 100.0) if closed_rows else 0.0
+
+        if self.halted_reason is None and total_pnl_usd <= -self.bot_config.max_drawdown_usd:
+            self.halted_reason = (
+                f"Max drawdown reached (${total_pnl_usd:.2f} <= -${self.bot_config.max_drawdown_usd:.2f})"
+            )
+            self._log_event({"event": "HALTED", "reason": self.halted_reason})
+
+        bar_atr_ratio = self._latest_bar_atr_ratio()
+        guard_status = self.market_guards.evaluate(
+            now,
+            spread_price=tick["spread"],
+            bar_range_atr_ratio=bar_atr_ratio,
+        )
+        if guard_status["blocked"] and guard_status["reason"] != self._last_guard_reason:
+            self._last_guard_reason = guard_status["reason"]
+            self._log_event({"event": "GUARD_BLOCKED", "reason": guard_status["reason"]})
+        elif not guard_status["blocked"]:
+            self._last_guard_reason = None
+
+        htf_macro = self._get_htf_macro_bias()
+        ltf_cooldown_until = self._compute_ltf_cooldown_until(closed_rows, now)
+        ltf_in_cooldown = ltf_cooldown_until is not None
+        weekend_paused = bool(self.bot_config.weekday_only and now.weekday() >= 5)
+
+        entry_allowed = (not weekend_paused) and (not bool(guard_status["blocked"]))
+        if self.halted_reason is None and entry_allowed and pos is None:
+            candidates: list[dict[str, Any]] = []
+            for slot in self.bot_config.slots:
+                sig = self._evaluate_slot(slot)
+                if sig is not None:
+                    candidates.append(sig)
+            best = self._select_best_signal(candidates, m15_consensus, ltf_in_cooldown, htf_macro)
+            if best is not None:
+                self._place_entry_and_brackets(best, tick)
+                pos = self.client.get_position(sym)
+                floating_usd = float(pos["profitUsd"]) if pos is not None else 0.0
+                total_pnl_usd = realized_usd + floating_usd
+                allocated_equity = budget + total_pnl_usd
+        else:
+            # Advance bar trackers without trading while open/paused
+            for slot in self.bot_config.slots:
+                df = self._get_klines_cached(slot.timeframe, limit=10, ttl_sec=10.0)
+                if not df.empty:
+                    self.last_bar_time[f"{slot.timeframe}:{slot.strategy}"] = int(df["time"].iloc[-1])
+
+        open_pos_list: list[dict[str, Any]] = []
+        if pos is not None:
+            meta = self.active_trade_meta or {}
+            strat_raw = str(meta.get("strategy", ""))
+            open_pos_list.append(
+                {
+                    "ticket": int(meta.get("orderId", 1)),
+                    "symbol": sym,
+                    "side": pos["side"],
+                    "volume": round(float(pos["qty"]), 4),
+                    "priceOpen": round(float(pos["entryPrice"]), 2),
+                    "sl": round(float(meta.get("sl", 0.0)), 2),
+                    "tp": round(float(meta.get("tp", 0.0)), 2),
+                    "profitUsd": round(float(pos["profitUsd"]), 4),
+                    "comment": f"bn-{meta.get('timeframe', '')}-{strat_raw[:8]}",
+                    "timeframe": str(meta.get("timeframe", "")),
+                    "strategy": STRATEGY_LABELS.get(strat_raw, strat_raw or "Binance Demo"),
+                }
+            )
+
+        acct = self.client.get_account()
+        notional = round(self.bot_config.margin_usd * self.bot_config.leverage, 2)
+        est_qty = round_step(notional / max(tick["bid"], 1.0), self.filters["stepSize"])
+        state = {
+            "venue": "BINANCE_DEMO",
+            "status": "HALTED" if self.halted_reason else "RUNNING",
+            "haltedReason": self.halted_reason,
+            "symbol": sym,
+            "demoOnly": True,
+            "startedAt": self.started_at_iso,
+            "updatedAt": datetime.now(tz=timezone.utc).isoformat(),
+            "budgetUsd": budget,
+            "notionalUsd": notional,
+            "maxDrawdownUsd": self.bot_config.max_drawdown_usd,
+            "lotSize": est_qty,
+            "leverage": self.bot_config.leverage,
+            "riskReward": "1:2",
+            "entryWindowUtc": "Mon-Fri UTC" if self.bot_config.weekday_only else "24/7",
+            "demoWalletBalanceUsd": round(float(acct.get("totalWalletBalance", 0.0)), 2),
+            "allocatedEquityUsd": round(allocated_equity, 2),
+            "realizedPnlUsd": round(realized_usd, 4),
+            "realizedPnlPct": round((realized_usd / budget * 100.0) if budget > 0 else 0.0, 2),
+            "floatingPnlUsd": round(floating_usd, 4),
+            "floatingPnlPct": round((floating_usd / budget * 100.0) if budget > 0 else 0.0, 2),
+            "totalPnlUsd": round(total_pnl_usd, 4),
+            "totalPnlPct": round((total_pnl_usd / budget * 100.0) if budget > 0 else 0.0, 2),
+            "totalFeesUsd": round(-total_comm, 4),
+            "spreadUsdPerTrade": round(tick["spread"] * est_qty, 4),
+            "closedTrades": len(closed_rows),
+            "wins": wins,
+            "losses": losses,
+            "winRatePct": round(wr_pct, 1),
+            "bid": tick["bid"],
+            "ask": tick["ask"],
+            "guardStatus": guard_status,
+            "selectorStatus": {
+                "policy": "POLICY_D_MACRO",
+                "minConfidence": self.bot_config.min_confidence,
+                "m15Consensus": m15_consensus["side"],
+                "m15Adx": m15_consensus["adx"],
+                "m15EmaBias": m15_consensus["emaBias"],
+                "m15StTrend": m15_consensus["stTrend"],
+                "m15Close": m15_consensus["close"],
+                "m15Ema200": m15_consensus["ema200"],
+                "htfMacro": htf_macro["side"],
+                "h1Bias": htf_macro["h1Bias"],
+                "h4Bias": htf_macro["h4Bias"],
+                "weekendPaused": weekend_paused,
+                "trendShiftExit": "M15_EMA200_BREACH" if self.bot_config.exit_on_m15_ema200_breach else "OFF",
+                "ltfPaused": ltf_in_cooldown,
+                "ltfCooldownUntilUtc": ltf_cooldown_until.isoformat() if ltf_cooldown_until is not None else None,
+            },
+            "slots": [asdict(s) for s in self.bot_config.slots],
+            "activeTradeMeta": self.active_trade_meta,
+            "openPositions": open_pos_list,
+            "closedDeals": closed_rows[:20],
+            "botTrades": closed_rows[:50],
+            "allTrades": closed_rows[:50],
+            "recentEvents": self.recent_events[-15:],
+        }
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        self.state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        return state
+
+    def run_forever(self) -> None:
+        self.connect()
+        self._log_event(
+            {
+                "event": "BOT_STARTED",
+                "venue": "BINANCE_DEMO",
+                "symbol": self.bot_config.symbol,
+                "marginUsd": self.bot_config.margin_usd,
+                "leverage": self.bot_config.leverage,
+                "notionalUsd": self.bot_config.margin_usd * self.bot_config.leverage,
+                "slots": [f"{s.timeframe}:{s.strategy}" for s in self.bot_config.slots],
+            }
+        )
+        print(
+            f"[BinanceDemoTrader] Started on {self.bot_config.symbol} | "
+            f"Margin=${self.bot_config.margin_usd:.0f} x {self.bot_config.leverage}x "
+            f"(${self.bot_config.margin_usd * self.bot_config.leverage:.0f} pos) | "
+            f"MaxDD=${self.bot_config.max_drawdown_usd:.0f} | 24/7={not self.bot_config.weekday_only}",
+            flush=True,
+        )
+        try:
+            while True:
+                try:
+                    st = self.step()
+                    print(
+                        f"[{st['updatedAt']}] BINANCE_DEMO {st['symbol']} bid={st['bid']} | "
+                        f"Eq=${st['allocatedEquityUsd']:.2f} (PnL={st['totalPnlUsd']:+.2f}) | "
+                        f"Open={len(st['openPositions'])} Closed={st['closedTrades']} "
+                        f"H4/H1={st['selectorStatus']['htfMacro']} M15={st['selectorStatus']['m15Consensus']}",
+                        flush=True,
+                    )
+                except Exception as exc:
+                    self._log_event({"event": "STEP_ERROR", "error": str(exc)})
+                    print(f"[BinanceDemoTrader] Transient error: {exc} — retrying in 5s", flush=True)
+                    time.sleep(5.0)
+                    continue
+                time.sleep(self.bot_config.poll_seconds)
+        except KeyboardInterrupt:
+            pass
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Live Binance USD-M Futures Demo BTCUSDT trader")
+    parser.add_argument("--symbol", default="BTCUSDT")
+    parser.add_argument("--margin-usd", type=float, default=100.0)
+    parser.add_argument("--leverage", type=int, default=10)
+    parser.add_argument("--max-dd", type=float, default=100.0)
+    parser.add_argument("--poll", type=float, default=2.0)
+    parser.add_argument("--weekday-only", action="store_true", help="Skip Sat/Sun weekend entries")
+    parser.add_argument("--once", action="store_true")
+    args = parser.parse_args()
+
+    base_url, api_key, api_secret = load_binance_demo_credentials()
+    client = BinanceFuturesDemoClient(base_url, api_key, api_secret)
+    cfg = BinanceBotConfig(
+        symbol=args.symbol,
+        margin_usd=args.margin_usd,
+        leverage=args.leverage,
+        max_drawdown_usd=args.max_dd,
+        poll_seconds=args.poll,
+        weekday_only=args.weekday_only,
+    )
+    trader = BinanceDemoLiveTrader(client, cfg)
+    if args.once:
+        trader.connect()
+        print(json.dumps(trader.step(), indent=2))
+    else:
+        trader.run_forever()
+
+
+if __name__ == "__main__":
+    main()
