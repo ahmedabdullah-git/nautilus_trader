@@ -411,8 +411,10 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
+    @app.get("/api/overview")
     @app.get("/api/gold/overview")
-    def gold_overview(
+    def market_overview(
+        symbol: str = Query("XAUUSDm"),
         timeframes: str = Query("M5,M15,M30,H1,H4"),
         bars: int = Query(250, ge=60, le=1000),
         fast_ema: int = Query(9, ge=2, le=100),
@@ -433,12 +435,12 @@ def create_app(
         )
         try:
             items = bridge.gold_overview(
-                symbol="XAUUSDm",
+                symbol=symbol,
                 timeframes=tf_list,
                 bars=bars,
                 params=params,
             )
-            return {"symbol": "XAUUSDm", "items": items}
+            return {"symbol": symbol, "items": items}
         except Exception as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 

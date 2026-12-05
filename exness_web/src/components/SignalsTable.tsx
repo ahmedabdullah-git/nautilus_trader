@@ -13,12 +13,13 @@ import {
 import type { SignalRecord } from "@/types";
 
 interface SignalsTableProps {
+  label: string;
   signals: SignalRecord[];
 }
 
 type SortKey = "time" | "confidence" | "pnl";
 
-export function SignalsTable({ signals }: SignalsTableProps) {
+export function SignalsTable({ label, signals }: SignalsTableProps) {
   const [sortKey, setSortKey] = useState<SortKey>("time");
   const [desc, setDesc] = useState(true);
 
@@ -43,7 +44,9 @@ export function SignalsTable({ signals }: SignalsTableProps) {
   return (
     <Card>
       <CardHeader className="flex-row items-center justify-between space-y-0 pb-2">
-        <CardTitle>Recent Gold Signals ({rows.length})</CardTitle>
+        <CardTitle>
+          Recent {label} Signals ({rows.length})
+        </CardTitle>
         <span className="text-[11px] text-muted-foreground">Click column headers to sort</span>
       </CardHeader>
       <CardContent className="pt-1">

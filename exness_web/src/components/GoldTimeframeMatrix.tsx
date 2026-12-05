@@ -5,12 +5,16 @@ import { cn } from "@/lib/utils";
 import type { GoldOverviewItem } from "@/types";
 
 interface GoldTimeframeMatrixProps {
+  symbol: string;
+  label: string;
   items: GoldOverviewItem[];
   activeTimeframe: string;
   onSelectTimeframe: (tf: string) => void;
 }
 
 export function GoldTimeframeMatrix({
+  symbol,
+  label,
   items,
   activeTimeframe,
   onSelectTimeframe,
@@ -20,13 +24,13 @@ export function GoldTimeframeMatrix({
       <CardHeader className="flex-row items-center justify-between space-y-0 pb-3">
         <CardTitle className="flex items-center gap-1.5 text-amber-300">
           <Clock className="h-4 w-4" />
-          Gold MTF Matrix
+          {label} MTF Matrix
         </CardTitle>
-        <Badge variant="gold">XAUUSDm</Badge>
+        <Badge variant="gold">{symbol}</Badge>
       </CardHeader>
       <CardContent className="flex flex-col gap-2 pt-0">
         {items.length === 0 && (
-          <div className="text-xs text-muted-foreground py-3">Loading Gold timeframes...</div>
+          <div className="text-xs text-muted-foreground py-3">Loading {label} timeframes...</div>
         )}
 
         {items.map((item) => {
