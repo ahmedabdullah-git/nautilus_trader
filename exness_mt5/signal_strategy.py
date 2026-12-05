@@ -28,7 +28,7 @@ MT5_TIMEFRAMES: dict[str, str] = {
 class SignalParams:
     """Parameters for the Trend, Mean Reversion, and Hurst Auto signal engines."""
 
-    strategy: str = "trend"  # "vwap_pullback" | "trend" | "mean_reversion" | "hurst_auto"
+    strategy: str = "trend"  # "kama_hma" | "ichimoku_tenkan" | "vwap_pullback" | "trend" | "mean_reversion" | "hurst_auto"
     use_filters: bool = False  # EMA200 trend gate + ADX chop filter + breakeven
     session_only: bool = False  # Restrict signals to London/NY high-liquidity hours (07:00-17:00 UTC)
     session_start_utc: int = 7
@@ -106,6 +106,34 @@ class BacktestSummary:
     trades: list[BacktestTrade]
 
 
+def _compute_kama(close: pd.Series, period: int = 14, fast: int = 2, slow: int = 30) -> pd.Series:
+    """Kaufman Adaptive Moving Average (ported from crates/indicators/src/average/ama.rs)."""
+    c = close.to_numpy(float)
+    kama = c.copy()
+    fast_sc = 2.0 / (fast + 1.0)
+    slow_sc = 2.0 / (slow + 1.0)
+    for i in range(period, len(c)):
+        change = abs(c[i] - c[i - period])
+        vol = float(np.sum(np.abs(np.diff(c[i - period : i + 1]))))
+        er = (change / vol) if vol > 0 else 0.0
+        sc = (er * (fast_sc - slow_sc) + slow_sc) ** 2
+        kama[i] = kama[i - 1] + sc * (c[i] - kama[i - 1])
+    return pd.Series(kama, index=close.index)
+
+
+def _compute_wma(series: pd.Series, period: int) -> pd.Series:
+    weights = np.arange(1, period + 1, dtype=float)
+    denom = float(weights.sum())
+    return series.rolling(period, min_periods=period).apply(lambda x: float(np.dot(x, weights)) / denom, raw=True)
+
+
+def _compute_hma(close: pd.Series, period: int = 16) -> pd.Series:
+    """Hull Moving Average (ported from crates/indicators/src/average/hma.rs)."""
+    half = max(2, period // 2)
+    sqrt_p = max(2, int(round(np.sqrt(period))))
+    return _compute_wma(2.0 * _compute_wma(close, half) - _compute_wma(close, period), sqrt_p)
+
+
 def compute_indicators(df: pd.DataFrame, params: SignalParams) -> pd.DataFrame:
     """Compute EMA, ATR, Supertrend, RSI, and non-repainting BUY/SELL signals."""
     out = df.copy()
@@ -122,6 +150,22 @@ def compute_indicators(df: pd.DataFrame, params: SignalParams) -> pd.DataFrame:
     vol = out["tick_volume"].astype(float).clip(lower=1.0) if "tick_volume" in out.columns else pd.Series(1.0, index=out.index)
     typical = (high + low + close) / 3.0
     out["vwap_50"] = (typical * vol).rolling(50, min_periods=20).sum() / vol.rolling(50, min_periods=20).sum()
+
+    # KAMA, HMA, Kaufman Efficiency Ratio(14), and Ichimoku Cloud (9/26/52, strictly causal)
+    out["kama"] = _compute_kama(close, period=14)
+    out["hma"] = _compute_hma(close, period=16)
+    change14 = (close - close.shift(14)).abs()
+    vol14 = close.diff().abs().rolling(14, min_periods=14).sum().replace(0.0, np.nan)
+    out["er"] = (change14 / vol14).fillna(0.0)
+
+    tenkan = (high.rolling(9).max() + low.rolling(9).min()) / 2.0
+    kijun = (high.rolling(26).max() + low.rolling(26).min()) / 2.0
+    span_a = ((tenkan + kijun) / 2.0).shift(26)
+    span_b = ((high.rolling(52).max() + low.rolling(52).min()) / 2.0).shift(26)
+    out["tenkan"] = tenkan
+    out["kijun"] = kijun
+    out["cloud_top"] = pd.concat([span_a, span_b], axis=1).max(axis=1)
+    out["cloud_bot"] = pd.concat([span_a, span_b], axis=1).min(axis=1)
 
     prev_close = close.shift(1)
     tr = pd.concat(
@@ -318,8 +362,54 @@ def compute_indicators(df: pd.DataFrame, params: SignalParams) -> pd.DataFrame:
         & out["rsi"].between(35.0, 60.0)
     )
 
+    # 4) KAMA + HMA + Kaufman Efficiency Ratio (all-timeframe adaptive trend continuation)
+    kama_er_min = 0.30 if params.use_filters else 0.25
+    kama_bull_trig = (
+        (close > out["kama"])
+        & (out["kama"] > out["ema_200"])
+        & (out["hma"] > out["hma"].shift(1))
+        & (out["hma"].shift(1) <= out["hma"].shift(2))
+        & (out["er"] >= kama_er_min)
+        & (close > open_s)
+        & candle_ok
+        & out["rsi"].between(45.0, 68.0)
+    )
+    kama_bear_trig = (
+        (close < out["kama"])
+        & (out["kama"] < out["ema_200"])
+        & (out["hma"] < out["hma"].shift(1))
+        & (out["hma"].shift(1) >= out["hma"].shift(2))
+        & (out["er"] >= kama_er_min)
+        & (close < open_s)
+        & candle_ok
+        & out["rsi"].between(32.0, 55.0)
+    )
+
+    # 5) Ichimoku Tenkan Pullback + Efficiency Ratio (M1/M30 scalping specialist)
+    ichi_er_min = 0.25 if params.use_filters else 0.20
+    ichi_bull_trig = (
+        (close > out["cloud_top"])
+        & (out["tenkan"] > out["kijun"])
+        & (low <= out["tenkan"])
+        & (close > out["tenkan"])
+        & (out["er"] >= ichi_er_min)
+        & (close > open_s)
+        & candle_ok
+        & out["rsi"].between(45.0, 68.0)
+    )
+    ichi_bear_trig = (
+        (close < out["cloud_bot"])
+        & (out["tenkan"] < out["kijun"])
+        & (high >= out["tenkan"])
+        & (close < out["tenkan"])
+        & (out["er"] >= ichi_er_min)
+        & (close < open_s)
+        & candle_ok
+        & out["rsi"].between(32.0, 55.0)
+    )
+
     strat = params.strategy.lower()
-    warmup = max(params.slow_ema, params.atr_period, params.rsi_period, params.mr_window, 50)
+    warmup = max(params.slow_ema, params.atr_period, params.rsi_period, params.mr_window, 78)
     signal = np.full(n, "HOLD", dtype=object)
     hurst_vals = out["hurst"].to_numpy()
 
@@ -338,7 +428,17 @@ def compute_indicators(df: pd.DataFrame, params: SignalParams) -> pd.DataFrame:
     for i in range(warmup, n):
         if not bool(session_ok[i]):
             continue
-        if strat == "vwap_pullback":
+        if strat == "kama_hma":
+            if bool(kama_bull_trig.iloc[i]):
+                signal[i] = "BUY"
+            elif bool(kama_bear_trig.iloc[i]):
+                signal[i] = "SELL"
+        elif strat == "ichimoku_tenkan":
+            if bool(ichi_bull_trig.iloc[i]):
+                signal[i] = "BUY"
+            elif bool(ichi_bear_trig.iloc[i]):
+                signal[i] = "SELL"
+        elif strat == "vwap_pullback":
             if bool(vwap_bull_trig.iloc[i]):
                 signal[i] = "BUY"
             elif bool(vwap_bear_trig.iloc[i]):
@@ -385,11 +485,11 @@ def backtrack_signals(
     active_sl: float = 0.0
     strat_key = cfg.strategy.lower()
     is_mr = strat_key == "mean_reversion"
-    is_vwap = strat_key == "vwap_pullback"
-    # VWAP pullback uses 2.0x ATR SL (noise buffer) + 1.5x ATR TP for ~60-71% win rate
-    effective_sl_mult = 2.0 if is_vwap else cfg.sl_atr_mult
-    effective_tp_mult = cfg.tp1_atr_mult if (is_mr or is_vwap) else cfg.tp_atr_mult
-    cooldown = 3 if is_vwap else 0
+    is_pullback = strat_key in ("vwap_pullback", "kama_hma", "ichimoku_tenkan")
+    # Pullback engines use 2.0x ATR SL (noise buffer) + 1.5x ATR TP + 3-bar cooldown
+    effective_sl_mult = 2.0 if is_pullback else cfg.sl_atr_mult
+    effective_tp_mult = cfg.tp1_atr_mult if (is_mr or is_pullback) else cfg.tp_atr_mult
+    cooldown = 3 if is_pullback else 0
     last_exit_idx = -cooldown
 
     for i in range(len(enriched)):
@@ -416,12 +516,12 @@ def backtrack_signals(
                     trades.append(BacktestTrade(open_sig, ts, open_sig.tp, "TP", pnl))
                     open_sig = None
                     last_exit_idx = i
-                elif (not is_vwap) and sig_str == "SELL":
+                elif (not is_pullback) and sig_str == "SELL":
                     pnl = (cl - open_sig.entry) - cfg.spread_cost
                     trades.append(BacktestTrade(open_sig, ts, cl, "REVERSE", pnl))
                     open_sig = None
                     last_exit_idx = i
-                elif (not is_vwap) and cfg.use_filters and hi >= open_sig.tp1 and active_sl < open_sig.entry:
+                elif (not is_pullback) and cfg.use_filters and hi >= open_sig.tp1 and active_sl < open_sig.entry:
                     # Move stop to breakeven (+small buffer) once TP1 is reached
                     active_sl = open_sig.entry + cfg.spread_cost
             else:
@@ -436,12 +536,12 @@ def backtrack_signals(
                     trades.append(BacktestTrade(open_sig, ts, open_sig.tp, "TP", pnl))
                     open_sig = None
                     last_exit_idx = i
-                elif (not is_vwap) and sig_str == "BUY":
+                elif (not is_pullback) and sig_str == "BUY":
                     pnl = (open_sig.entry - cl) - cfg.spread_cost
                     trades.append(BacktestTrade(open_sig, ts, cl, "REVERSE", pnl))
                     open_sig = None
                     last_exit_idx = i
-                elif (not is_vwap) and cfg.use_filters and lo <= open_sig.tp1 and active_sl > open_sig.entry:
+                elif (not is_pullback) and cfg.use_filters and lo <= open_sig.tp1 and active_sl > open_sig.entry:
                     active_sl = open_sig.entry - cfg.spread_cost
 
         # Open a new trade if flat, past cooldown, and signal triggered

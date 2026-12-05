@@ -28,7 +28,7 @@ export async function fetchGoldChart(
 export async function fetchGoldOverview(params: StrategyFormValues): Promise<GoldOverviewPayload> {
   const query = new URLSearchParams({
     timeframes: "M5,M15,M30,H1,H4",
-    bars: String(Math.min(params.bars, 500)),
+    bars: String(Math.min(params.bars, 1000)),
     fast_ema: String(params.fastEma),
     slow_ema: String(params.slowEma),
     supertrend_mult: String(params.supertrendMult),
