@@ -83,6 +83,7 @@ export function LiveBotCard({ bot }: LiveBotCardProps) {
     );
   }
 
+  const isBinance = bot.venue === "BINANCE_DEMO";
   const pnl = bot.totalPnlUsd ?? 0;
   const budget = bot.budgetUsd ?? 100;
   const pnlPct = bot.totalPnlPct ?? (budget > 0 ? (pnl / budget) * 100 : 0);
@@ -110,9 +111,12 @@ export function LiveBotCard({ bot }: LiveBotCardProps) {
       <CardHeader className="flex-row flex-wrap items-center justify-between gap-2 space-y-0 pb-2">
         <CardTitle className="flex items-center gap-2 text-amber-300">
           <Bot className="h-4 w-4" />
-          Live Demo Bot · {bot.symbol} (${(bot.budgetUsd ?? 100).toFixed(0)} · {bot.lotSize ?? 0.01}{" "}
-          lot · {bot.riskReward ?? "1:2"} RR
-          {bot.leverage ? ` · 1:${bot.leverage}` : ""})
+          {isBinance ? "Binance Demo Bot" : "Live Demo Bot"} · {bot.symbol} ($
+          {(bot.budgetUsd ?? 100).toFixed(0)}
+          {isBinance && bot.notionalUsd
+            ? ` margin · ${bot.leverage ?? 10}× ($${bot.notionalUsd.toFixed(0)} pos)`
+            : ` · ${bot.lotSize ?? 0.01} lot${bot.leverage ? ` · 1:${bot.leverage}` : ""}`}{" "}
+          · {bot.riskReward ?? "1:2"} RR)
         </CardTitle>
         <div className="flex flex-wrap items-center gap-2">
           <Badge variant="secondary">{formatSlotsBadge(bot.slots)}</Badge>
@@ -293,7 +297,7 @@ export function LiveBotCard({ bot }: LiveBotCardProps) {
                 <span className="font-semibold">Open Position #{activePos.ticket}</span>
                 <Badge variant={activePos.side === "BUY" ? "bull" : "bear"}>{activePos.side}</Badge>
                 <Badge variant="outline" className="font-mono">
-                  {activePos.volume} lot
+                  {activePos.volume} {isBinance ? "BTC" : "lot"}
                 </Badge>
                 {activePos.timeframe && (
                   <Badge variant="gold" className="font-mono">

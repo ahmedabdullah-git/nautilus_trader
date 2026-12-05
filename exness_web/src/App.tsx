@@ -128,38 +128,41 @@ export function App() {
     wsSnap && wsSnap.symbol === symbol && wsSnap.timeframe === timeframe ? wsSnap : null;
   const liveTick = activeWsSnap?.tick ?? data?.tick ?? null;
   const liveAccount = activeWsSnap?.account ?? data?.account ?? null;
+  const isBinanceBot = botQuery.data?.venue === "BINANCE_DEMO";
   const mergedBot = botQuery.data
-    ? {
-        ...botQuery.data,
-        bid: wsSnap?.tick ? wsSnap.tick.bid : botQuery.data.bid,
-        ask: wsSnap?.tick ? wsSnap.tick.ask : botQuery.data.ask,
-        openPositions: wsSnap ? wsSnap.openPositions : botQuery.data.openPositions,
-        floatingPnlUsd: wsSnap ? wsSnap.floatingPnlUsd : botQuery.data.floatingPnlUsd,
-        totalPnlUsd: wsSnap
-          ? Number(((botQuery.data.realizedPnlUsd ?? 0) + wsSnap.floatingPnlUsd).toFixed(4))
-          : botQuery.data.totalPnlUsd,
-        totalPnlPct: wsSnap
-          ? Number(
-              (
-                (((botQuery.data.realizedPnlUsd ?? 0) + wsSnap.floatingPnlUsd) /
-                  (botQuery.data.budgetUsd ?? 100)) *
-                100
-              ).toFixed(2),
-            )
-          : botQuery.data.totalPnlPct,
-        floatingPnlPct: wsSnap
-          ? Number(((wsSnap.floatingPnlUsd / (botQuery.data.budgetUsd ?? 100)) * 100).toFixed(2))
-          : botQuery.data.floatingPnlPct,
-        allocatedEquityUsd: wsSnap
-          ? Number(
-              (
-                (botQuery.data.budgetUsd ?? 100) +
-                (botQuery.data.realizedPnlUsd ?? 0) +
-                wsSnap.floatingPnlUsd
-              ).toFixed(2),
-            )
-          : botQuery.data.allocatedEquityUsd,
-      }
+    ? isBinanceBot
+      ? botQuery.data
+      : {
+          ...botQuery.data,
+          bid: wsSnap?.tick ? wsSnap.tick.bid : botQuery.data.bid,
+          ask: wsSnap?.tick ? wsSnap.tick.ask : botQuery.data.ask,
+          openPositions: wsSnap ? wsSnap.openPositions : botQuery.data.openPositions,
+          floatingPnlUsd: wsSnap ? wsSnap.floatingPnlUsd : botQuery.data.floatingPnlUsd,
+          totalPnlUsd: wsSnap
+            ? Number(((botQuery.data.realizedPnlUsd ?? 0) + wsSnap.floatingPnlUsd).toFixed(4))
+            : botQuery.data.totalPnlUsd,
+          totalPnlPct: wsSnap
+            ? Number(
+                (
+                  (((botQuery.data.realizedPnlUsd ?? 0) + wsSnap.floatingPnlUsd) /
+                    (botQuery.data.budgetUsd ?? 100)) *
+                  100
+                ).toFixed(2),
+              )
+            : botQuery.data.totalPnlPct,
+          floatingPnlPct: wsSnap
+            ? Number(((wsSnap.floatingPnlUsd / (botQuery.data.budgetUsd ?? 100)) * 100).toFixed(2))
+            : botQuery.data.floatingPnlPct,
+          allocatedEquityUsd: wsSnap
+            ? Number(
+                (
+                  (botQuery.data.budgetUsd ?? 100) +
+                  (botQuery.data.realizedPnlUsd ?? 0) +
+                  wsSnap.floatingPnlUsd
+                ).toFixed(2),
+              )
+            : botQuery.data.allocatedEquityUsd,
+        }
     : null;
   const liveOpenPosition = mergedBot?.openPositions?.[0] ?? null;
   const lastUpdated = activeWsSnap
