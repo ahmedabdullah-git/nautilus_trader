@@ -7,8 +7,8 @@ import { Label } from "@/components/ui/label";
 import type { StrategyFormValues, StrategyMode } from "@/types";
 
 export const DEFAULT_STRATEGY_PARAMS: StrategyFormValues = {
-  strategy: "trend",
-  useFilters: true,
+  strategy: "vwap_pullback",
+  useFilters: false,
   fastEma: 9,
   slowEma: 21,
   supertrendMult: 2.0,
@@ -69,9 +69,10 @@ export function StrategyForm({ values, onApply }: StrategyFormProps) {
                   onChange={(e) => field.handleChange(e.target.value as StrategyMode)}
                   className="flex h-8 w-full rounded-md border border-input bg-background px-2 py-1 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
-                  <option value="hurst_auto">Hurst Auto (Regime)</option>
-                  <option value="mean_reversion">Mean Reversion (Z+RSI)</option>
+                  <option value="vwap_pullback">VWAP Pullback (60%+ WR)</option>
                   <option value="trend">Trend (VixAlgo)</option>
+                  <option value="mean_reversion">Mean Reversion (Z+RSI)</option>
+                  <option value="hurst_auto">Hurst Auto (Regime)</option>
                 </select>
               </div>
             )}
