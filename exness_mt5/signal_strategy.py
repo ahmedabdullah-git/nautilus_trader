@@ -28,8 +28,11 @@ MT5_TIMEFRAMES: dict[str, str] = {
 class SignalParams:
     """Parameters for the Trend, Mean Reversion, and Hurst Auto signal engines."""
 
-    strategy: str = "trend"  # "trend" | "mean_reversion" | "hurst_auto"
+    strategy: str = "trend"  # "vwap_pullback" | "trend" | "mean_reversion" | "hurst_auto"
     use_filters: bool = False  # EMA200 trend gate + ADX chop filter + breakeven
+    session_only: bool = False  # Restrict signals to London/NY high-liquidity hours (07:00-17:00 UTC)
+    session_start_utc: int = 7
+    session_end_utc: int = 17
     fast_ema: int = 9
     slow_ema: int = 21
     htf_ema: int = 200
@@ -320,7 +323,21 @@ def compute_indicators(df: pd.DataFrame, params: SignalParams) -> pd.DataFrame:
     signal = np.full(n, "HOLD", dtype=object)
     hurst_vals = out["hurst"].to_numpy()
 
+    # Optional London/NY session gate (07:00-17:00 UTC)
+    if params.session_only:
+        if "time" in out.columns:
+            hours = pd.to_datetime(out["time"], unit="s", utc=True).dt.hour
+        elif "time_str" in out.columns:
+            hours = pd.to_datetime(out["time_str"], utc=True, errors="coerce").dt.hour.fillna(12)
+        else:
+            hours = pd.Series(12, index=out.index)
+        session_ok = hours.between(params.session_start_utc, params.session_end_utc).to_numpy()
+    else:
+        session_ok = np.ones(n, dtype=bool)
+
     for i in range(warmup, n):
+        if not bool(session_ok[i]):
+            continue
         if strat == "vwap_pullback":
             if bool(vwap_bull_trig.iloc[i]):
                 signal[i] = "BUY"

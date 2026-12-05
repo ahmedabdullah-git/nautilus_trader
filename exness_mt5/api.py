@@ -389,10 +389,12 @@ def create_app(
         supertrend_mult: float = Query(2.0, ge=0.5, le=6.0),
         strategy: str = Query("trend"),
         use_filters: bool = Query(False),
+        session_only: bool = Query(False),
     ) -> dict[str, Any]:
         params = SignalParams(
             strategy=strategy,
             use_filters=use_filters,
+            session_only=session_only,
             fast_ema=fast_ema,
             slow_ema=slow_ema,
             supertrend_mult=supertrend_mult,
@@ -418,11 +420,13 @@ def create_app(
         supertrend_mult: float = Query(2.0, ge=0.5, le=6.0),
         strategy: str = Query("trend"),
         use_filters: bool = Query(False),
+        session_only: bool = Query(False),
     ) -> dict[str, Any]:
         tf_list = [t.strip().upper() for t in timeframes.split(",") if t.strip()]
         params = SignalParams(
             strategy=strategy,
             use_filters=use_filters,
+            session_only=session_only,
             fast_ema=fast_ema,
             slow_ema=slow_ema,
             supertrend_mult=supertrend_mult,

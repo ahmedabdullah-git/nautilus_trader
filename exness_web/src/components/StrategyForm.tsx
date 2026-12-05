@@ -9,6 +9,7 @@ import type { StrategyFormValues, StrategyMode } from "@/types";
 export const DEFAULT_STRATEGY_PARAMS: StrategyFormValues = {
   strategy: "vwap_pullback",
   useFilters: false,
+  sessionOnly: true,
   fastEma: 9,
   slowEma: 21,
   supertrendMult: 2.0,
@@ -35,6 +36,7 @@ export function StrategyForm({ values, onApply }: StrategyFormProps) {
       onApply({
         strategy: value.strategy,
         useFilters: value.useFilters,
+        sessionOnly: value.sessionOnly,
         fastEma: Math.max(2, Math.min(100, Math.round(value.fastEma))),
         slowEma: Math.max(5, Math.min(200, Math.round(value.slowEma))),
         supertrendMult: Math.max(0.5, Math.min(6.0, Number(value.supertrendMult))),
@@ -74,6 +76,23 @@ export function StrategyForm({ values, onApply }: StrategyFormProps) {
                   <option value="mean_reversion">Mean Reversion (Z+RSI)</option>
                   <option value="hurst_auto">Hurst Auto (Regime)</option>
                 </select>
+              </div>
+            )}
+          </form.Field>
+
+          <form.Field name="sessionOnly">
+            {(field) => (
+              <div className="flex flex-col gap-1">
+                <Label htmlFor="sessionOnly">Session</Label>
+                <Button
+                  id="sessionOnly"
+                  type="button"
+                  size="default"
+                  variant={field.state.value ? "success" : "outline"}
+                  onClick={() => field.handleChange(!field.state.value)}
+                >
+                  {field.state.value ? "LDN/NY 07–17 UTC" : "24h All"}
+                </Button>
               </div>
             )}
           </form.Field>
