@@ -24,6 +24,57 @@ from exness_mt5.signal_strategy import (
 )
 
 
+_STRATEGY_LABELS: dict[str, str] = {
+    "vwap_pul": "VWAP Pullback",
+    "vwap_pullback": "VWAP Pullback",
+    "ichimoku": "Ichimoku Tenkan",
+    "ichimoku_tenkan": "Ichimoku Tenkan",
+    "kama_hma": "KAMA + HMA + ER",
+    "trend": "Trend (VixAlgo)",
+    "mean_rev": "Mean Reversion",
+    "mean_reversion": "Mean Reversion",
+    "hurst_au": "Hurst Auto",
+    "hurst_auto": "Hurst Auto",
+}
+
+
+def _parse_signal_meta(comment: str, order_lookup: dict[int, dict[str, str]] | None = None, order_id: int = 0) -> tuple[str, str]:
+    """Resolve (timeframe, strategy_label) from trade log or MT5 comment like 'nt-M1-vwap_pul'."""
+    if order_lookup and order_id in order_lookup:
+        rec = order_lookup[order_id]
+        tf = rec.get("timeframe", "")
+        strat = _STRATEGY_LABELS.get(rec.get("strategy", ""), rec.get("strategy", ""))
+        if tf or strat:
+            return tf, strat
+    parts = comment.split("-")
+    if len(parts) >= 3 and parts[0] == "nt":
+        tf = parts[1].upper()
+        strat_key = "-".join(parts[2:])
+        return tf, _STRATEGY_LABELS.get(strat_key, strat_key)
+    return "", ""
+
+
+def _load_order_signal_lookup() -> dict[int, dict[str, str]]:
+    """Map MT5 order/position IDs to exact timeframe + strategy from logs/btc_live_trades.jsonl."""
+    path = Path("logs") / "btc_live_trades.jsonl"
+    lookup: dict[int, dict[str, str]] = {}
+    if not path.is_file():
+        return lookup
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            ev = json.loads(line)
+            if ev.get("event") == "ORDER_FILLED" and ev.get("order"):
+                lookup[int(ev["order"])] = {
+                    "timeframe": str(ev.get("timeframe", "")),
+                    "strategy": str(ev.get("strategy", "")),
+                }
+    except Exception:
+        pass
+    return lookup
+
+
 def _rates_to_df(rates: Any) -> pd.DataFrame:
     df = pd.DataFrame(rates)
     df["time_str"] = [
@@ -118,10 +169,13 @@ class _MT5LiveBridge:
 
         bot_positions = []
         floating_usd = 0.0
+        order_lookup = _load_order_signal_lookup()
         for p in raw_pos:
             if int(getattr(p, "magic", 0)) == 20260002:
                 prof = float(getattr(p, "profit", 0.0))
                 floating_usd += prof
+                comment_str = str(getattr(p, "comment", ""))
+                tf_label, strat_label = _parse_signal_meta(comment_str, order_lookup, int(p.ticket))
                 bot_positions.append(
                     {
                         "ticket": int(p.ticket),
@@ -132,7 +186,9 @@ class _MT5LiveBridge:
                         "sl": float(getattr(p, "sl", 0.0)),
                         "tp": float(getattr(p, "tp", 0.0)),
                         "profitUsd": round(prof, 4),
-                        "comment": str(getattr(p, "comment", "")),
+                        "comment": comment_str,
+                        "timeframe": tf_label,
+                        "strategy": strat_label,
                     }
                 )
 
@@ -158,6 +214,86 @@ class _MT5LiveBridge:
             "openPositions": bot_positions,
             "floatingPnlUsd": round(floating_usd, 4),
         }
+
+    def get_trade_history(self, magic_number: int = 20260002, days: int = 14) -> dict[str, Any]:
+        """Fetch real MT5 closed trades paired by position_id (bot-only and full account)."""
+        now_ts = int(time.time())
+        start_ts = now_ts - days * 86400
+        with self._lock:
+            mt5 = self._ensure_connected_locked()
+            deals = mt5.history_deals_get(start_ts, now_ts + 3600) or ()
+            deal_in = getattr(mt5, "DEAL_ENTRY_IN", 0)
+            deal_out = getattr(mt5, "DEAL_ENTRY_OUT", 1)
+            deal_buy = getattr(mt5, "DEAL_TYPE_BUY", 0)
+
+        by_pos: dict[int, dict[str, Any]] = {}
+        for d in deals:
+            pos_id = int(getattr(d, "position_id", 0) or 0)
+            if pos_id <= 0:
+                continue
+            entry_kind = int(getattr(d, "entry", -1))
+            bucket = by_pos.setdefault(pos_id, {"in": None, "out": []})
+            if entry_kind == deal_in and bucket["in"] is None:
+                bucket["in"] = d
+            elif entry_kind == deal_out:
+                bucket["out"].append(d)
+
+        all_trades: list[dict[str, Any]] = []
+        bot_trades: list[dict[str, Any]] = []
+        order_lookup = _load_order_signal_lookup()
+
+        for pos_id, pair in by_pos.items():
+            outs = pair["out"]
+            if not outs:
+                continue
+            in_d = pair["in"]
+            last_out = outs[-1]
+            magic = int(getattr(in_d or last_out, "magic", 0))
+            profit = sum(
+                float(getattr(o, "profit", 0.0))
+                + float(getattr(o, "swap", 0.0))
+                + float(getattr(o, "commission", 0.0))
+                for o in outs
+            )
+            if in_d is not None:
+                side = "BUY" if int(getattr(in_d, "type", 0)) == deal_buy else "SELL"
+                entry_px = float(getattr(in_d, "price", 0.0))
+                open_ts = int(getattr(in_d, "time", 0))
+                tag = str(getattr(in_d, "comment", "") or getattr(last_out, "comment", ""))
+                in_order = int(getattr(in_d, "order", 0))
+            else:
+                side = "SELL" if int(getattr(last_out, "type", 0)) == deal_buy else "BUY"
+                entry_px = 0.0
+                open_ts = int(getattr(last_out, "time", 0))
+                tag = str(getattr(last_out, "comment", ""))
+                in_order = 0
+
+            tf_label, strat_label = _parse_signal_meta(tag, order_lookup, in_order or pos_id)
+            close_ts = int(getattr(last_out, "time", 0))
+            record = {
+                "positionId": pos_id,
+                "symbol": str(getattr(last_out, "symbol", "")),
+                "side": side,
+                "volume": float(getattr(last_out, "volume", 0.0)),
+                "entryPrice": entry_px,
+                "exitPrice": float(getattr(last_out, "price", 0.0)),
+                "openTime": datetime.fromtimestamp(open_ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+                "closeTime": datetime.fromtimestamp(close_ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+                "closeTs": close_ts,
+                "profitUsd": round(profit, 2),
+                "outcome": "WIN" if profit > 0 else ("BE" if abs(profit) < 1e-6 else "LOSS"),
+                "tag": tag,
+                "timeframe": tf_label,
+                "strategy": strat_label,
+                "magic": magic,
+            }
+            all_trades.append(record)
+            if magic == magic_number:
+                bot_trades.append(record)
+
+        all_trades.sort(key=lambda r: r["closeTs"], reverse=True)
+        bot_trades.sort(key=lambda r: r["closeTs"], reverse=True)
+        return {"botTrades": bot_trades[:50], "allTrades": all_trades[:50]}
 
     def get_account(self) -> dict[str, Any]:
         with self._lock:
@@ -553,6 +689,9 @@ def create_app(
             data["totalPnlUsd"] = round(total, 4)
             data["allocatedEquityUsd"] = round(float(data.get("budgetUsd", 100.0)) + total, 2)
             data["updatedAt"] = datetime.now(tz=timezone.utc).isoformat()
+            hist = bridge.get_trade_history(int(data.get("magicNumber", 20260002)))
+            data["botTrades"] = hist["botTrades"]
+            data["allTrades"] = hist["allTrades"]
         except Exception:
             pass
         return data

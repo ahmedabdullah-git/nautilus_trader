@@ -1,6 +1,16 @@
-import { Bot, ShieldAlert, Target } from "lucide-react";
+import { Bot, ChevronDown, ChevronUp, History, ShieldAlert, Target } from "lucide-react";
+import { useState } from "react";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
 import type { LiveBotPosition, LiveBotStatus } from "@/types";
 
 interface LiveBotCardProps {
@@ -11,7 +21,6 @@ function positionStats(pos: LiveBotPosition, currentPrice: number | null) {
   const isBuy = pos.side === "BUY";
   const slDist = Math.abs(pos.priceOpen - pos.sl);
   const tpDist = Math.abs(pos.tp - pos.priceOpen);
-  // For BTCUSDm/XAUUSDm contract=1/100; approximate USD risk/reward from lot*dist for BTCUSDm
   const riskUsd = pos.symbol.includes("XAU") ? slDist * pos.volume * 100 : slDist * pos.volume;
   const rewardUsd = pos.symbol.includes("XAU") ? tpDist * pos.volume * 100 : tpDist * pos.volume;
   const rr = slDist > 0 ? tpDist / slDist : 0;
@@ -26,6 +35,9 @@ function positionStats(pos: LiveBotPosition, currentPrice: number | null) {
 }
 
 export function LiveBotCard({ bot }: LiveBotCardProps) {
+  const [showHistory, setShowHistory] = useState(false);
+  const [historyScope, setHistoryScope] = useState<"bot" | "all">("bot");
+
   if (!bot || bot.status === "STOPPED") {
     return (
       <Card>
@@ -43,7 +55,10 @@ export function LiveBotCard({ bot }: LiveBotCardProps) {
   const pnl = bot.totalPnlUsd ?? 0;
   const openPos = bot.openPositions ?? [];
   const activePos = openPos[0] ?? null;
-  const closedDeals = bot.closedDeals ?? [];
+  const botTrades = bot.botTrades ?? [];
+  const allTrades = bot.allTrades ?? [];
+  const visibleTrades = historyScope === "bot" ? botTrades : allTrades;
+
   const currentPrice = activePos
     ? activePos.side === "BUY"
       ? (bot.bid ?? null)
@@ -60,8 +75,22 @@ export function LiveBotCard({ bot }: LiveBotCardProps) {
           lot · {bot.riskReward ?? "1:2"} RR
           {bot.leverage ? ` · 1:${bot.leverage}` : ""})
         </CardTitle>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Badge variant="secondary">M15 VWAP · M5 Ichimoku · M1 VWAP (2×SL / 4×TP)</Badge>
+          <Button
+            type="button"
+            size="sm"
+            variant={showHistory ? "default" : "outline"}
+            onClick={() => setShowHistory((prev) => !prev)}
+          >
+            <History className="h-3.5 w-3.5" />
+            Past Trades ({botTrades.length} / {allTrades.length})
+            {showHistory ? (
+              <ChevronUp className="h-3.5 w-3.5" />
+            ) : (
+              <ChevronDown className="h-3.5 w-3.5" />
+            )}
+          </Button>
           <Badge variant={bot.status === "RUNNING" ? "bull" : "bear"}>{bot.status}</Badge>
         </div>
       </CardHeader>
@@ -126,7 +155,13 @@ export function LiveBotCard({ bot }: LiveBotCardProps) {
                 <Badge variant="outline" className="font-mono">
                   {activePos.volume} lot
                 </Badge>
-                {activePos.comment && (
+                {activePos.timeframe && (
+                  <Badge variant="gold" className="font-mono">
+                    {activePos.timeframe}
+                  </Badge>
+                )}
+                {activePos.strategy && <Badge variant="secondary">{activePos.strategy}</Badge>}
+                {!activePos.strategy && activePos.comment && (
                   <Badge variant="secondary" className="font-mono">
                     {activePos.comment}
                   </Badge>
@@ -191,18 +226,103 @@ export function LiveBotCard({ bot }: LiveBotCardProps) {
           </div>
         )}
 
-        {closedDeals.length > 0 && (
-          <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
-            <span>Last closed deals:</span>
-            {closedDeals.slice(-5).map((d) => (
-              <Badge
-                key={d.deal}
-                variant={d.profitUsd >= 0 ? "bull" : "bear"}
-                className="font-mono"
-              >
-                {d.time.slice(11, 16)} {d.profitUsd >= 0 ? "+" : ""}${d.profitUsd.toFixed(2)}
-              </Badge>
-            ))}
+        {showHistory && (
+          <div className="flex flex-col gap-2 rounded-lg border border-border bg-background/70 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-foreground">
+                Closed MT5 Trades (Last 14 Days)
+              </span>
+              <div className="flex items-center gap-1 rounded-md border border-border bg-card p-0.5">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={historyScope === "bot" ? "default" : "ghost"}
+                  onClick={() => setHistoryScope("bot")}
+                >
+                  Bot Only ({botTrades.length})
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={historyScope === "all" ? "default" : "ghost"}
+                  onClick={() => setHistoryScope("all")}
+                >
+                  All Demo Account ({allTrades.length})
+                </Button>
+              </div>
+            </div>
+
+            {visibleTrades.length === 0 ? (
+              <div className="py-4 text-center text-xs text-muted-foreground">
+                No closed {historyScope === "bot" ? "bot " : ""}trades yet — closed positions will
+                appear here automatically.
+              </div>
+            ) : (
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Closed (UTC)</TableHead>
+                    <TableHead>Symbol</TableHead>
+                    <TableHead>TF</TableHead>
+                    <TableHead>Signal Strategy</TableHead>
+                    <TableHead>Side</TableHead>
+                    <TableHead>Lot</TableHead>
+                    <TableHead>Entry</TableHead>
+                    <TableHead>Exit</TableHead>
+                    <TableHead>Result</TableHead>
+                    <TableHead>PnL ($)</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {visibleTrades.map((tr) => (
+                    <TableRow key={tr.positionId}>
+                      <TableCell className="font-mono text-muted-foreground">
+                        {tr.closeTime}
+                      </TableCell>
+                      <TableCell className="font-semibold">{tr.symbol}</TableCell>
+                      <TableCell>
+                        {tr.timeframe ? (
+                          <Badge variant="gold" className="font-mono">
+                            {tr.timeframe}
+                          </Badge>
+                        ) : (
+                          <span className="text-muted-foreground">--</span>
+                        )}
+                      </TableCell>
+                      <TableCell className="text-foreground">
+                        {tr.strategy || tr.tag || "Manual / Test"}
+                      </TableCell>
+                      <TableCell>
+                        <Badge variant={tr.side === "BUY" ? "bull" : "bear"}>{tr.side}</Badge>
+                      </TableCell>
+                      <TableCell className="font-mono">{tr.volume}</TableCell>
+                      <TableCell className="font-mono">{tr.entryPrice.toFixed(2)}</TableCell>
+                      <TableCell className="font-mono">{tr.exitPrice.toFixed(2)}</TableCell>
+                      <TableCell>
+                        <Badge
+                          variant={
+                            tr.outcome === "WIN"
+                              ? "bull"
+                              : tr.outcome === "LOSS"
+                                ? "bear"
+                                : "secondary"
+                          }
+                        >
+                          {tr.outcome}
+                        </Badge>
+                      </TableCell>
+                      <TableCell
+                        className={`font-mono font-semibold ${
+                          tr.profitUsd >= 0 ? "text-emerald-400" : "text-rose-400"
+                        }`}
+                      >
+                        {tr.profitUsd >= 0 ? "+" : ""}${tr.profitUsd.toFixed(2)}
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            )}
           </div>
         )}
       </CardContent>

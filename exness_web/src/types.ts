@@ -157,6 +157,8 @@ export interface LiveBotPosition {
   tp: number;
   profitUsd: number;
   comment: string;
+  timeframe?: string;
+  strategy?: string;
 }
 
 export interface LiveBotDeal {
@@ -168,6 +170,24 @@ export interface LiveBotDeal {
   profitUsd: number;
   comment: string;
   time: string;
+}
+
+export interface LiveBotHistoryTrade {
+  positionId: number;
+  symbol: string;
+  side: "BUY" | "SELL";
+  volume: number;
+  entryPrice: number;
+  exitPrice: number;
+  openTime: string;
+  closeTime: string;
+  closeTs: number;
+  profitUsd: number;
+  outcome: "WIN" | "LOSS" | "BE";
+  tag: string;
+  timeframe?: string;
+  strategy?: string;
+  magic: number;
 }
 
 export interface LiveBotStatus {
@@ -192,4 +212,6 @@ export interface LiveBotStatus {
   updatedAt?: string;
   openPositions?: LiveBotPosition[];
   closedDeals?: LiveBotDeal[];
+  botTrades?: LiveBotHistoryTrade[];
+  allTrades?: LiveBotHistoryTrade[];
 }
