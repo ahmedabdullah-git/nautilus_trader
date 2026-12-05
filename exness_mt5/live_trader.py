@@ -97,6 +97,7 @@ class LiveBotConfig:
     m15_boss_adx_min: float = 20.0
     require_m15_consensus_for_ltf: bool = True
     ltf_loss_cooldown_minutes: int = 90
+    exit_on_m15_ema200_breach: bool = True
     slots: tuple[StrategySlot, ...] = DEFAULT_BTC_SLOTS
     guards: MarketGuardConfig = MarketGuardConfig()
 
@@ -149,6 +150,9 @@ class DemoLiveTrader:
             "adx": None,
             "emaBias": "NEUTRAL",
             "stTrend": "NEUTRAL",
+            "close": None,
+            "ema200": None,
+            "barCloseTs": 0,
         }
 
     @property
@@ -377,7 +381,13 @@ class DemoLiveTrader:
             self.bot_config.flat_minute_utc,
         )
 
-    def _close_position(self, pos: Any, reason: str) -> dict[str, Any] | None:
+    def _close_position(
+        self,
+        pos: Any,
+        reason: str,
+        event_name: str = "EOD_FLATTENED",
+        extra: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
         sym = str(pos.symbol)
         tick = self.mt5.symbol_info_tick(sym)
         if tick is None:
@@ -399,13 +409,15 @@ class DemoLiveTrader:
             "type_filling": self.mt5.ORDER_FILLING_IOC,
         }
         res = self.mt5.order_send(req)
-        payload = {
-            "event": "EOD_FLATTENED",
+        payload: dict[str, Any] = {
+            "event": event_name,
             "reason": reason,
             "ticket": int(pos.ticket),
             "retcode": int(getattr(res, "retcode", -1)) if res is not None else -1,
             "price": float(getattr(res, "price", price)) if res is not None else price,
         }
+        if extra:
+            payload.update(extra)
         self._log_event(payload)
         return payload
 
@@ -471,8 +483,50 @@ class DemoLiveTrader:
             "adx": adx,
             "emaBias": ema_bias,
             "stTrend": st_bias,
+            "close": round(close, 4),
+            "ema200": round(ema200, 4),
+            "barCloseTs": latest_ts + 900,
         }
         return self._m15_cache_consensus
+
+    def _check_m15_ema200_invalidation(
+        self,
+        positions: list[Any],
+        m15_consensus: dict[str, Any],
+    ) -> bool:
+        """Rule 4c: close open trade if a fresh closed M15 candle breaks M15 EMA200 against it."""
+        if not self.bot_config.exit_on_m15_ema200_breach or not positions:
+            return False
+        m15_close = m15_consensus.get("close")
+        m15_ema200 = m15_consensus.get("ema200")
+        bar_close_ts = int(m15_consensus.get("barCloseTs") or 0)
+        if m15_close is None or m15_ema200 is None or bar_close_ts <= 0:
+            return False
+
+        closed_any = False
+        buy_type = getattr(self.mt5, "POSITION_TYPE_BUY", 0)
+        for pos in positions:
+            pos_open_ts = int(getattr(pos, "time", 0) or 0)
+            # Only act on an M15 bar that closed strictly AFTER the position was opened
+            if pos_open_ts > 0 and bar_close_ts <= pos_open_ts:
+                continue
+            is_buy = int(pos.type) == buy_type
+            invalidated = (is_buy and float(m15_close) < float(m15_ema200)) or (
+                (not is_buy) and float(m15_close) > float(m15_ema200)
+            )
+            if invalidated:
+                self._close_position(
+                    pos,
+                    reason="nt-m15-e200-exit",
+                    event_name="TREND_SHIFT_EXIT",
+                    extra={
+                        "side": "BUY" if is_buy else "SELL",
+                        "m15Close": float(m15_close),
+                        "m15Ema200": float(m15_ema200),
+                    },
+                )
+                closed_any = True
+        return closed_any
 
     def _compute_ltf_cooldown_until(
         self,
@@ -542,6 +596,11 @@ class DemoLiveTrader:
         """Run one poll cycle: sync MT5 state, enforce $100 drawdown, day-trade & macro/shock guards."""
         now = now_utc if now_utc is not None else datetime.now(tz=timezone.utc)
         positions = self._get_bot_positions()
+        m15_consensus = self._get_m15_consensus()
+
+        # Rule 4c: structural M15 EMA200 trend-shift invalidation exit
+        if positions and self._check_m15_ema200_invalidation(positions, m15_consensus):
+            positions = self._get_bot_positions()
 
         # Day-trade EOD flatten before rollover (default 20:30 UTC)
         if positions and self._is_eod_flatten_time(now):
@@ -598,7 +657,6 @@ class DemoLiveTrader:
         elif not guard_status["blocked"]:
             self._last_guard_reason = None
 
-        m15_consensus = self._get_m15_consensus()
         ltf_cooldown_until = self._compute_ltf_cooldown_until(closed_deals, now)
         ltf_in_cooldown = ltf_cooldown_until is not None
 
@@ -684,6 +742,9 @@ class DemoLiveTrader:
                 "m15Adx": m15_consensus["adx"],
                 "m15EmaBias": m15_consensus["emaBias"],
                 "m15StTrend": m15_consensus["stTrend"],
+                "m15Close": m15_consensus["close"],
+                "m15Ema200": m15_consensus["ema200"],
+                "trendShiftExit": "M15_EMA200_BREACH" if self.bot_config.exit_on_m15_ema200_breach else "OFF",
                 "ltfPaused": ltf_in_cooldown,
                 "ltfCooldownUntilUtc": ltf_cooldown_until.isoformat() if ltf_cooldown_until is not None else None,
             },

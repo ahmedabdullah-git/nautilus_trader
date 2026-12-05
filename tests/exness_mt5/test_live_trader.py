@@ -329,3 +329,47 @@ def test_policy_d_selector_ranking_consensus_and_ltf_cooldown(tmp_path: Path) ->
     assert trader._select_best_signal(ltf_only, {"side": "BUY", "adx": 28.0}, ltf_in_cooldown=True) is None
     m15_cool = trader._select_best_signal(cands, {"side": "BUY", "adx": 28.0}, ltf_in_cooldown=True)
     assert m15_cool is not None and m15_cool["timeframe"] == "M15"
+
+
+def test_m15_ema200_trend_shift_exit(tmp_path: Path) -> None:
+    buy_pos = SimpleNamespace(
+        ticket=7771,
+        symbol="BTCUSDm",
+        type=0,  # BUY
+        volume=0.01,
+        price_open=43000.0,
+        sl=42500.0,
+        tp=44000.0,
+        profit=-2.0,
+        swap=0.0,
+        magic=20260002,
+        comment="nt-M5-alligato",
+        time=1796300000,
+    )
+    mt5 = FakeBotMT5(trade_mode=0, open_positions=(buy_pos,))
+    trader = DemoLiveTrader(
+        ExnessMT5Config(),
+        LiveBotConfig(guards=MarketGuardConfig(fetch_live_calendar=False)),
+        mt5_module=mt5,
+        state_path=tmp_path / "exit.json",
+        events_path=tmp_path / "exit.jsonl",
+    )
+
+    # 1) Stale M15 candle that closed BEFORE position opened -> must NOT close
+    stale = {"close": 42000.0, "ema200": 42500.0, "barCloseTs": 1796299900}
+    assert trader._check_m15_ema200_invalidation([buy_pos], stale) is False
+    assert len(mt5.sent_requests) == 0
+
+    # 2) Fresh M15 candle closing ABOVE EMA200 -> BUY stays open
+    valid_bull = {"close": 43100.0, "ema200": 42500.0, "barCloseTs": 1796300900}
+    assert trader._check_m15_ema200_invalidation([buy_pos], valid_bull) is False
+    assert len(mt5.sent_requests) == 0
+
+    # 3) Fresh M15 candle closing BELOW EMA200 -> BUY invalidated & closed
+    broken_bull = {"close": 42400.0, "ema200": 42500.0, "barCloseTs": 1796301800}
+    assert trader._check_m15_ema200_invalidation([buy_pos], broken_bull) is True
+    assert len(mt5.sent_requests) == 1
+    assert mt5.sent_requests[0]["position"] == 7771
+    assert mt5.sent_requests[0]["type"] == FakeBotMT5.ORDER_TYPE_SELL
+    assert mt5.sent_requests[0]["comment"] == "nt-m15-e200-exit"
+    assert trader.recent_events[-1]["event"] == "TREND_SHIFT_EXIT"
