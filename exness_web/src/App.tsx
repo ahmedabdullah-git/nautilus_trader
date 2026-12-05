@@ -130,6 +130,8 @@ export function App() {
   const mergedBot = botQuery.data
     ? {
         ...botQuery.data,
+        bid: wsSnap?.tick ? wsSnap.tick.bid : botQuery.data.bid,
+        ask: wsSnap?.tick ? wsSnap.tick.ask : botQuery.data.ask,
         openPositions: wsSnap ? wsSnap.openPositions : botQuery.data.openPositions,
         floatingPnlUsd: wsSnap ? wsSnap.floatingPnlUsd : botQuery.data.floatingPnlUsd,
         totalPnlUsd: wsSnap
