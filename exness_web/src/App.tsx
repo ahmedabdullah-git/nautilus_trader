@@ -1,303 +1,245 @@
-import { useCallback, useEffect, useState } from "react";
-import { LiveChart } from "./components/LiveChart";
-import { ScannerSidebar } from "./components/ScannerSidebar";
-import type { ChartPayload, ScannerItem, ScannerPayload } from "./types";
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { Activity, Coins, Pause, Play, RefreshCw, TrendingDown, TrendingUp } from "lucide-react";
+import { useState } from "react";
+import { GoldTimeframeMatrix } from "@/components/GoldTimeframeMatrix";
+import { LiveChart } from "@/components/LiveChart";
+import { SignalsTable } from "@/components/SignalsTable";
+import { DEFAULT_STRATEGY_PARAMS, StrategyForm } from "@/components/StrategyForm";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent } from "@/components/ui/card";
+import { fetchGoldChart, fetchGoldOverview, GOLD_SYMBOL } from "@/lib/api";
+import type { StrategyFormValues } from "@/types";
 
-const WATCHLIST = ["XAUUSDm", "EURUSDm", "GBPUSDm", "USDJPYm", "BTCUSDm"];
 const TIMEFRAMES = ["M1", "M5", "M15", "M30", "H1", "H4"];
 
-function fmtPrice(value: number, symbol: string): string {
-  const digits = symbol.includes("XAU") || symbol.includes("BTC") ? 2 : 5;
-  return value.toFixed(digits);
-}
-
 export function App() {
-  const [symbol, setSymbol] = useState("XAUUSDm");
   const [timeframe, setTimeframe] = useState("M15");
-  const [fastEma, setFastEma] = useState(9);
-  const [slowEma, setSlowEma] = useState(21);
-  const [supertrendMult, setSupertrendMult] = useState(2.0);
+  const [params, setParams] = useState<StrategyFormValues>(DEFAULT_STRATEGY_PARAMS);
   const [showStructure, setShowStructure] = useState(true);
   const [livePolling, setLivePolling] = useState(true);
-  const [data, setData] = useState<ChartPayload | null>(null);
-  const [scannerItems, setScannerItems] = useState<ScannerItem[]>([]);
-  const [error, setError] = useState<string | null>(null);
-  const [lastUpdated, setLastUpdated] = useState<string>("--");
 
-  const fetchChart = useCallback(async () => {
-    try {
-      const params = new URLSearchParams({
-        symbol,
-        timeframe,
-        bars: "300",
-        fast_ema: String(fastEma),
-        slow_ema: String(slowEma),
-        supertrend_mult: String(supertrendMult),
-      });
-      const res = await fetch(`/api/chart?${params.toString()}`);
-      if (!res.ok) {
-        const body = await res.text();
-        throw new Error(body || `HTTP ${res.status}`);
-      }
-      const payload = (await res.json()) as ChartPayload;
-      setData(payload);
-      setError(null);
-      setLastUpdated(new Date().toLocaleTimeString());
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to fetch live MT5 data");
-    }
-  }, [symbol, timeframe, fastEma, slowEma, supertrendMult]);
+  const chartQuery = useQuery({
+    queryKey: ["gold-chart", timeframe, params],
+    queryFn: () => fetchGoldChart(timeframe, params),
+    refetchInterval: livePolling ? 2000 : false,
+    placeholderData: keepPreviousData,
+  });
 
-  const fetchScanner = useCallback(async () => {
-    try {
-      const params = new URLSearchParams({
-        symbols: WATCHLIST.join(","),
-        timeframe,
-        bars: "250",
-        fast_ema: String(fastEma),
-        slow_ema: String(slowEma),
-        supertrend_mult: String(supertrendMult),
-      });
-      const res = await fetch(`/api/scanner?${params.toString()}`);
-      if (!res.ok) return;
-      const payload = (await res.json()) as ScannerPayload;
-      setScannerItems(payload.items);
-    } catch {
-      // Keep previous scanner state on transient poll error
-    }
-  }, [timeframe, fastEma, slowEma, supertrendMult]);
+  const overviewQuery = useQuery({
+    queryKey: ["gold-overview", params],
+    queryFn: () => fetchGoldOverview(params),
+    refetchInterval: livePolling ? 6000 : false,
+    placeholderData: keepPreviousData,
+  });
 
-  useEffect(() => {
-    void fetchChart();
-    if (!livePolling) return;
-    const timer = window.setInterval(() => {
-      void fetchChart();
-    }, 2000);
-    return () => window.clearInterval(timer);
-  }, [fetchChart, livePolling]);
-
-  useEffect(() => {
-    void fetchScanner();
-    if (!livePolling) return;
-    const timer = window.setInterval(() => {
-      void fetchScanner();
-    }, 6000);
-    return () => window.clearInterval(timer);
-  }, [fetchScanner, livePolling]);
-
-  const recentSignals = data ? [...data.signals].reverse().slice(0, 12) : [];
+  const data = chartQuery.data ?? null;
+  const overviewItems = overviewQuery.data?.items ?? [];
+  const lastUpdated = chartQuery.dataUpdatedAt
+    ? new Date(chartQuery.dataUpdatedAt).toLocaleTimeString()
+    : "--";
 
   return (
-    <div className="app-shell">
-      <header className="top-bar">
-        <div className="brand">
-          <span className="dot" data-live={livePolling && !error} />
-          <h1>Exness VixAlgo Suite</h1>
-          {data?.account && (
-            <span className="pill">
-              #{data.account.login} · {data.account.server} · ${data.account.equity.toFixed(2)}{" "}
-              {data.account.currency}
-            </span>
-          )}
-        </div>
-
-        <div className="controls">
-          <select value={symbol} onChange={(e) => setSymbol(e.target.value)} aria-label="Symbol">
-            {WATCHLIST.map((sym) => (
-              <option key={sym} value={sym}>
-                {sym}
-              </option>
-            ))}
-          </select>
-
-          <div className="tf-group">
-            {TIMEFRAMES.map((tf) => (
-              <button
-                key={tf}
-                type="button"
-                className={tf === timeframe ? "active" : ""}
-                onClick={() => setTimeframe(tf)}
-              >
-                {tf}
-              </button>
-            ))}
+    <div className="mx-auto flex max-w-[1560px] flex-col gap-3 p-4">
+      <Card>
+        <CardContent className="flex flex-wrap items-center justify-between gap-3 p-3">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span
+              className={`h-2.5 w-2.5 rounded-full ${
+                livePolling && !chartQuery.isError
+                  ? "bg-emerald-400 shadow-[0_0_8px_#34d399]"
+                  : "bg-slate-500"
+              }`}
+            />
+            <div className="flex items-center gap-1.5">
+              <Coins className="h-4 w-4 text-amber-400" />
+              <h1 className="text-sm font-bold tracking-tight">Gold ({GOLD_SYMBOL}) VixAlgo</h1>
+            </div>
+            {data?.account && (
+              <Badge variant="secondary" className="font-mono">
+                #{data.account.login} · {data.account.server} · ${data.account.equity.toFixed(2)}{" "}
+                {data.account.currency}
+              </Badge>
+            )}
+            {data?.tick && (
+              <Badge variant="gold" className="font-mono">
+                BID {data.tick.bid.toFixed(2)} / ASK {data.tick.ask.toFixed(2)}
+              </Badge>
+            )}
           </div>
 
-          <button
-            type="button"
-            className={showStructure ? "active-toggle" : ""}
-            onClick={() => setShowStructure((prev) => !prev)}
-          >
-            BOS / CHoCH
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center gap-1 rounded-md border border-border bg-background p-0.5">
+              {TIMEFRAMES.map((tf) => (
+                <Button
+                  key={tf}
+                  type="button"
+                  size="sm"
+                  variant={tf === timeframe ? "default" : "ghost"}
+                  onClick={() => setTimeframe(tf)}
+                >
+                  {tf}
+                </Button>
+              ))}
+            </div>
 
-          <button
-            type="button"
-            className={livePolling ? "live-btn on" : "live-btn"}
-            onClick={() => setLivePolling((prev) => !prev)}
-          >
-            {livePolling ? "LIVE 2s" : "PAUSED"}
-          </button>
-        </div>
-      </header>
+            <Button
+              type="button"
+              size="sm"
+              variant={showStructure ? "default" : "outline"}
+              onClick={() => setShowStructure((prev) => !prev)}
+            >
+              BOS / CHoCH
+            </Button>
 
-      <div className="workspace-grid">
-        <ScannerSidebar
-          items={scannerItems}
-          activeSymbol={symbol}
-          timeframe={timeframe}
-          onSelectSymbol={setSymbol}
+            <Button
+              type="button"
+              size="sm"
+              variant={livePolling ? "success" : "outline"}
+              onClick={() => setLivePolling((prev) => !prev)}
+            >
+              {livePolling ? <Play className="h-3 w-3" /> : <Pause className="h-3 w-3" />}
+              {livePolling ? "LIVE 2s" : "PAUSED"}
+            </Button>
+
+            <Button
+              type="button"
+              size="icon"
+              variant="outline"
+              title="Refresh now"
+              onClick={() => {
+                void chartQuery.refetch();
+                void overviewQuery.refetch();
+              }}
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${chartQuery.isFetching ? "animate-spin" : ""}`} />
+            </Button>
+          </div>
+        </CardContent>
+      </Card>
+
+      <div className="grid grid-cols-1 items-start gap-3 lg:grid-cols-[260px_minmax(0,1fr)]">
+        <GoldTimeframeMatrix
+          items={overviewItems}
+          activeTimeframe={timeframe}
+          onSelectTimeframe={setTimeframe}
         />
 
-        <div className="main-column">
-          <section className="params-bar">
-            <label>
-              Fast EMA
-              <input
-                type="number"
-                min={2}
-                max={100}
-                value={fastEma}
-                onChange={(e) => setFastEma(Math.max(2, Number(e.target.value) || 9))}
-              />
-            </label>
-            <label>
-              Slow EMA
-              <input
-                type="number"
-                min={5}
-                max={200}
-                value={slowEma}
-                onChange={(e) => setSlowEma(Math.max(5, Number(e.target.value) || 21))}
-              />
-            </label>
-            <label>
-              Supertrend ATR×
-              <input
-                type="number"
-                step={0.1}
-                min={0.5}
-                max={6.0}
-                value={supertrendMult}
-                onChange={(e) => setSupertrendMult(Math.max(0.5, Number(e.target.value) || 2.0))}
-              />
-            </label>
+        <div className="flex min-w-0 flex-col gap-3">
+          <StrategyForm values={params} onApply={setParams} />
 
-            {data?.tick && (
-              <div className="tick-strip">
-                <span>
-                  BID <strong>{fmtPrice(data.tick.bid, symbol)}</strong>
-                </span>
-                <span>
-                  ASK <strong>{fmtPrice(data.tick.ask, symbol)}</strong>
-                </span>
-                <span className="muted">Updated {lastUpdated}</span>
-              </div>
-            )}
-          </section>
-
-          {error && <div className="error-banner">API error: {error}</div>}
-
-          {data && (
-            <section className="stats-grid">
-              <div className="stat-card">
-                <span className="label">Signal Bias</span>
-                <span
-                  className={`value ${
-                    data.regime.signalStrength.includes("BUY")
-                      ? "sig-buy"
-                      : data.regime.signalStrength.includes("SELL")
-                        ? "sig-sell"
-                        : "sig-hold"
-                  }`}
-                >
-                  {data.regime.signalStrength} ({data.regime.confidence}%)
-                </span>
-              </div>
-              <div className="stat-card">
-                <span className="label">MTF Trend (M5 / M15 / H1)</span>
-                <span className="value mtf-inline">
-                  {(["M5", "M15", "H1"] as const).map((tf) => {
-                    const dir = data.regime.mtf[tf] ?? "FLAT";
-                    return (
-                      <span
-                        key={tf}
-                        className={`mtf-dot ${dir === "BULL" ? "bull" : dir === "BEAR" ? "bear" : ""}`}
-                      >
-                        {tf}:{dir}
-                      </span>
-                    );
-                  })}
-                </span>
-              </div>
-              <div className="stat-card">
-                <span className="label">Volatility / RSI</span>
-                <span className="value">
-                  {data.regime.volatility} ({data.regime.atrRatio}×) · RSI {data.regime.rsi}
-                </span>
-              </div>
-              <div className="stat-card">
-                <span className="label">Win Rate / Signals</span>
-                <span className="value">
-                  {data.summary.winRatePct.toFixed(1)}% ({data.summary.wins}W/{data.summary.losses}
-                  L)
-                </span>
-              </div>
-              <div className="stat-card">
-                <span className="label">Net PnL / PF</span>
-                <span className={`value ${data.summary.netPnlPrice >= 0 ? "pos" : "neg"}`}>
-                  {data.summary.netPnlPrice >= 0 ? "+" : ""}
-                  {fmtPrice(data.summary.netPnlPrice, symbol)} · PF{" "}
-                  {data.summary.profitFactor !== null
-                    ? data.summary.profitFactor.toFixed(2)
-                    : "INF"}
-                </span>
-              </div>
-            </section>
+          {chartQuery.isError && (
+            <div className="rounded-lg border border-rose-500/50 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+              API error:{" "}
+              {chartQuery.error instanceof Error
+                ? chartQuery.error.message
+                : "Failed to load Gold data"}
+            </div>
           )}
 
-          <main className="chart-card">
-            <LiveChart data={data} showStructure={showStructure} />
-          </main>
+          {data && (
+            <div className="grid grid-cols-2 gap-2.5 xl:grid-cols-5">
+              <Card>
+                <CardContent className="p-3">
+                  <div className="text-[11px] uppercase tracking-wider text-muted-foreground">
+                    Gold Signal ({timeframe})
+                  </div>
+                  <div className="mt-1 flex items-center gap-1.5 text-base font-bold">
+                    {data.regime.trend === "BULL" ? (
+                      <TrendingUp className="h-4 w-4 text-emerald-400" />
+                    ) : (
+                      <TrendingDown className="h-4 w-4 text-rose-400" />
+                    )}
+                    <span
+                      className={
+                        data.regime.signalStrength.includes("BUY")
+                          ? "text-emerald-400"
+                          : data.regime.signalStrength.includes("SELL")
+                            ? "text-rose-400"
+                            : "text-muted-foreground"
+                      }
+                    >
+                      {data.regime.signalStrength} ({data.regime.confidence}%)
+                    </span>
+                  </div>
+                </CardContent>
+              </Card>
 
-          <section className="table-card">
-            <h2>Recent Signals ({recentSignals.length})</h2>
-            <table>
-              <thead>
-                <tr>
-                  <th>Time (UTC)</th>
-                  <th>Signal</th>
-                  <th>Conf</th>
-                  <th>Entry</th>
-                  <th>SL</th>
-                  <th>TP1</th>
-                  <th>TP2</th>
-                  <th>TP3</th>
-                  <th>Result</th>
-                  <th>PnL</th>
-                </tr>
-              </thead>
-              <tbody>
-                {recentSignals.map((sig) => (
-                  <tr key={`${sig.timestamp}-${sig.side}`}>
-                    <td>{sig.timestamp}</td>
-                    <td className={sig.side === "BUY" ? "pos" : "neg"}>{sig.strength}</td>
-                    <td>{sig.confidence}%</td>
-                    <td>{fmtPrice(sig.entry, symbol)}</td>
-                    <td>{fmtPrice(sig.sl, symbol)}</td>
-                    <td>{fmtPrice(sig.tp1, symbol)}</td>
-                    <td>{fmtPrice(sig.tp2, symbol)}</td>
-                    <td>{fmtPrice(sig.tp3, symbol)}</td>
-                    <td>{sig.outcome}</td>
-                    <td className={sig.pnl >= 0 ? "pos" : "neg"}>
-                      {sig.pnl >= 0 ? "+" : ""}
-                      {fmtPrice(sig.pnl, symbol)}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </section>
+              <Card>
+                <CardContent className="p-3">
+                  <div className="text-[11px] uppercase tracking-wider text-muted-foreground">
+                    MTF Trend (M5 / M15 / H1)
+                  </div>
+                  <div className="mt-1.5 flex flex-wrap gap-1">
+                    {(["M5", "M15", "H1"] as const).map((tf) => {
+                      const dir = data.regime.mtf[tf] ?? "FLAT";
+                      return (
+                        <Badge
+                          key={tf}
+                          variant={dir === "BULL" ? "bull" : dir === "BEAR" ? "bear" : "outline"}
+                        >
+                          {tf}:{dir}
+                        </Badge>
+                      );
+                    })}
+                  </div>
+                </CardContent>
+              </Card>
+
+              <Card>
+                <CardContent className="p-3">
+                  <div className="text-[11px] uppercase tracking-wider text-muted-foreground">
+                    Volatility / RSI
+                  </div>
+                  <div className="mt-1 flex items-center gap-1.5 text-sm font-semibold">
+                    <Activity className="h-3.5 w-3.5 text-amber-400" />
+                    {data.regime.volatility} ({data.regime.atrRatio}×) · RSI {data.regime.rsi}
+                  </div>
+                </CardContent>
+              </Card>
+
+              <Card>
+                <CardContent className="p-3">
+                  <div className="text-[11px] uppercase tracking-wider text-muted-foreground">
+                    Win Rate ({data.summary.totalSignals} signals)
+                  </div>
+                  <div className="mt-1 text-base font-bold">
+                    {data.summary.winRatePct.toFixed(1)}%{" "}
+                    <span className="text-xs font-normal text-muted-foreground">
+                      ({data.summary.wins}W / {data.summary.losses}L)
+                    </span>
+                  </div>
+                </CardContent>
+              </Card>
+
+              <Card>
+                <CardContent className="p-3">
+                  <div className="text-[11px] uppercase tracking-wider text-muted-foreground">
+                    Net PnL / PF · {lastUpdated}
+                  </div>
+                  <div
+                    className={`mt-1 font-mono text-base font-bold ${
+                      data.summary.netPnlPrice >= 0 ? "text-emerald-400" : "text-rose-400"
+                    }`}
+                  >
+                    {data.summary.netPnlPrice >= 0 ? "+" : ""}
+                    {data.summary.netPnlPrice.toFixed(2)} · PF{" "}
+                    {data.summary.profitFactor !== null
+                      ? data.summary.profitFactor.toFixed(2)
+                      : "∞"}
+                  </div>
+                </CardContent>
+              </Card>
+            </div>
+          )}
+
+          <Card>
+            <CardContent className="p-2">
+              <LiveChart data={data} showStructure={showStructure} />
+            </CardContent>
+          </Card>
+
+          <SignalsTable signals={data?.signals ?? []} />
         </div>
       </div>
     </div>

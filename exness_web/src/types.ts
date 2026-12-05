@@ -103,7 +103,7 @@ export interface ChartPayload {
   summary: BacktestSummaryPayload;
 }
 
-export interface ScannerItem {
+export interface GoldOverviewItem {
   symbol: string;
   timeframe: string;
   bid: number;
@@ -112,18 +112,21 @@ export interface ScannerItem {
   signalStrength: SignalStrength;
   confidence: number;
   rsi: number;
-  mtf: Record<string, "BULL" | "BEAR" | "FLAT">;
   winRatePct: number;
   profitFactor: number | null;
+  netPnlPrice: number;
+  totalSignals: number;
   lastSide: "BUY" | "SELL" | "HOLD";
-  lastEntry: number | null;
-  lastSl: number | null;
-  lastTp1: number | null;
-  lastTp2: number | null;
-  lastTp3: number | null;
 }
 
-export interface ScannerPayload {
-  timeframe: string;
-  items: ScannerItem[];
+export interface GoldOverviewPayload {
+  symbol: string;
+  items: GoldOverviewItem[];
+}
+
+export interface StrategyFormValues {
+  fastEma: number;
+  slowEma: number;
+  supertrendMult: number;
+  bars: number;
 }
