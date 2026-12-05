@@ -12,10 +12,11 @@ from pathlib import Path
 from typing import Any
 
 import pandas as pd
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import Body, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
 from exness_mt5.config import ExnessMT5Config
+from exness_mt5.market_guards import BOT_CONTROLS_FILE, read_guards_enabled, write_guards_enabled
 from exness_mt5.signal_strategy import (
     MT5_TIMEFRAMES,
     SignalParams,
@@ -730,6 +731,15 @@ def create_app(
                 if updated_raw:
                     age_sec = (datetime.now(tz=timezone.utc) - datetime.fromisoformat(updated_raw)).total_seconds()
                     if age_sec <= 60.0:
+                        if isinstance(bdata.get("guardStatus"), dict):
+                            eff = read_guards_enabled(
+                                bool(bdata["guardStatus"].get("enabled", True)),
+                                BOT_CONTROLS_FILE,
+                            )
+                            bdata["guardStatus"]["enabled"] = eff
+                            if not eff:
+                                bdata["guardStatus"]["blocked"] = False
+                                bdata["guardStatus"]["reason"] = None
                         return bdata
             except Exception:
                 pass
@@ -778,7 +788,20 @@ def create_app(
             data["totalFeesUsd"] = round(sum(float(t.get("feesUsd", 0.0)) for t in hist["botTrades"]), 4)
         except Exception:
             pass
+        if isinstance(data.get("guardStatus"), dict):
+            eff = read_guards_enabled(bool(data["guardStatus"].get("enabled", True)), BOT_CONTROLS_FILE)
+            data["guardStatus"]["enabled"] = eff
+            if not eff:
+                data["guardStatus"]["blocked"] = False
+                data["guardStatus"]["reason"] = None
         return data
+
+    @app.post("/api/bot/guards")
+    def set_bot_guards(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        if "enabled" not in payload or not isinstance(payload["enabled"], bool):
+            raise HTTPException(status_code=400, detail="Body must include boolean 'enabled'")
+        saved = write_guards_enabled(payload["enabled"], BOT_CONTROLS_FILE)
+        return {"ok": True, "guardsEnabled": saved["guardsEnabled"], "updatedAt": saved["updatedAt"]}
 
     @app.websocket("/ws/live")
     async def ws_live(

@@ -13,7 +13,7 @@ from typing import Any
 import pandas as pd
 
 from exness_mt5.config import ExnessMT5Config
-from exness_mt5.market_guards import MarketGuardConfig, MarketGuards
+from exness_mt5.market_guards import BOT_CONTROLS_FILE, MarketGuardConfig, MarketGuards, write_guards_enabled
 from exness_mt5.signal_strategy import (
     MT5_TIMEFRAMES,
     SignalParams,
@@ -873,8 +873,13 @@ def main() -> None:
     parser.add_argument("--max-dd", type=float, default=25.0)
     parser.add_argument("--lot", type=float, default=0.01)
     parser.add_argument("--poll", type=float, default=5.0)
+    parser.add_argument("--no-guards", action="store_true", help="Disable macro news blackout and spread/ATR circuit breaker")
     parser.add_argument("--once", action="store_true", help="Run a single poll cycle and exit")
     args = parser.parse_args()
+
+    if args.no_guards:
+        write_guards_enabled(False, BOT_CONTROLS_FILE)
+    guard_cfg = MarketGuardConfig(enabled=not args.no_guards, controls_path=BOT_CONTROLS_FILE)
 
     mt5_cfg = ExnessMT5Config.from_env()
     if args.gold_daytrade:
@@ -887,6 +892,7 @@ def main() -> None:
             poll_seconds=args.poll,
             day_trade=True,
             slots=DEFAULT_GOLD_DAYTRADE_SLOTS,
+            guards=guard_cfg,
         )
         trader = DemoLiveTrader(
             mt5_cfg,
@@ -901,6 +907,7 @@ def main() -> None:
             max_drawdown_usd=args.max_dd,
             lot_size=args.lot,
             poll_seconds=args.poll,
+            guards=guard_cfg,
         )
         trader = DemoLiveTrader(mt5_cfg, bot_cfg)
     if args.once:

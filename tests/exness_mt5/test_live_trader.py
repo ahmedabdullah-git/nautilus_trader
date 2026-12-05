@@ -18,7 +18,7 @@ from exness_mt5.live_trader import (
     LiveBotConfig,
     StrategySlot,
 )
-from exness_mt5.market_guards import MarketGuardConfig, MarketGuards, classify_macro_event
+from exness_mt5.market_guards import MarketGuardConfig, MarketGuards, classify_macro_event, write_guards_enabled
 
 
 class FakeBotMT5:
@@ -413,3 +413,31 @@ def test_row7_weekday_only_and_htf_macro_gate(tmp_path: Path) -> None:
     assert st_sat["selectorStatus"]["weekendPaused"] is True
     assert st_sat["entryWindowUtc"] == "Mon-Fri UTC"
     assert st_sat["selectorStatus"]["htfMacro"] in ("BUY", "SELL", "NEUTRAL")
+
+
+def test_market_guards_runtime_toggle(tmp_path: Path) -> None:
+    ctrl = tmp_path / "bot_controls.json"
+    cfg = MarketGuardConfig(
+        fetch_live_calendar=False,
+        max_spread_price=20.0,
+        controls_path=ctrl,
+    )
+    guards = MarketGuards("BTCUSDT", cfg)
+    now = datetime(2026, 12, 8, 10, 0, tzinfo=timezone.utc)
+
+    # Enabled by default -> spread spike blocks entries
+    st_on = guards.evaluate(now, spread_price=35.0, bar_range_atr_ratio=1.0)
+    assert st_on["enabled"] is True
+    assert st_on["blocked"] is True
+
+    # Runtime toggle OFF -> immediately unblocks and clears cooldown
+    write_guards_enabled(False, ctrl)
+    st_off = guards.evaluate(now, spread_price=35.0, bar_range_atr_ratio=5.0)
+    assert st_off["enabled"] is False
+    assert st_off["blocked"] is False
+
+    # Runtime toggle back ON -> immediately resumes protection
+    write_guards_enabled(True, ctrl)
+    st_back = guards.evaluate(now, spread_price=35.0, bar_range_atr_ratio=1.0)
+    assert st_back["enabled"] is True
+    assert st_back["blocked"] is True

@@ -24,7 +24,7 @@ from exness_mt5.live_trader import (
     StrategySlot,
     TF_SCORE_WEIGHT,
 )
-from exness_mt5.market_guards import MarketGuardConfig, MarketGuards
+from exness_mt5.market_guards import BOT_CONTROLS_FILE, MarketGuardConfig, MarketGuards, write_guards_enabled
 from exness_mt5.signal_strategy import SignalParams, compute_indicators
 
 
@@ -1027,8 +1027,12 @@ def main() -> None:
     parser.add_argument("--max-dd", type=float, default=100.0)
     parser.add_argument("--poll", type=float, default=2.0)
     parser.add_argument("--weekday-only", action="store_true", help="Skip Sat/Sun weekend entries")
+    parser.add_argument("--no-guards", action="store_true", help="Disable macro news blackout and spread/ATR circuit breaker")
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args()
+
+    if args.no_guards:
+        write_guards_enabled(False, BOT_CONTROLS_FILE)
 
     base_url, api_key, api_secret = load_binance_demo_credentials()
     client = BinanceFuturesDemoClient(base_url, api_key, api_secret)
@@ -1040,6 +1044,11 @@ def main() -> None:
         max_drawdown_usd=args.max_dd,
         poll_seconds=args.poll,
         weekday_only=args.weekday_only,
+        guards=MarketGuardConfig(
+            enabled=not args.no_guards,
+            max_spread_price=25.0,
+            controls_path=BOT_CONTROLS_FILE,
+        ),
     )
     trader = BinanceDemoLiveTrader(client, cfg)
     if args.once:
