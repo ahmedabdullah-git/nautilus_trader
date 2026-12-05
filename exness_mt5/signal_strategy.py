@@ -348,31 +348,6 @@ def compute_indicators(df: pd.DataFrame, params: SignalParams) -> pd.DataFrame:
 
     out["structure"] = structure
 
-    # Confluence confidence score (0-100) per bar
-    ema_bull = (out["ema_fast"] > out["ema_slow"]).to_numpy()
-    rsi_arr = out["rsi"].to_numpy()
-    atr_ratio_arr = atr_ratio.to_numpy()
-    confidence = np.zeros(n, dtype=np.int32)
-    for i in range(n):
-        bull = trend[i] == 1
-        score = 35  # Supertrend base alignment
-        if (bull and ema_bull[i]) or ((not bull) and (not ema_bull[i])):
-            score += 25
-        if bull and 45.0 <= rsi_arr[i] <= params.rsi_buy_max:
-            score += 20
-        elif (not bull) and params.rsi_sell_min <= rsi_arr[i] <= 55.0:
-            score += 20
-        elif (bull and rsi_arr[i] < 45.0) or ((not bull) and rsi_arr[i] > 55.0):
-            score += 10
-        if atr_ratio_arr[i] >= 0.95:
-            score += 10
-        if (bull and structure[i] in ("BULL_BOS", "BULL_CHOCH")) or (
-            (not bull) and structure[i] in ("BEAR_BOS", "BEAR_CHOCH")
-        ):
-            score += 10
-        confidence[i] = min(score, 100)
-    out["confidence"] = confidence
-
     # 1) Trend-following triggers (VixAlgo Supertrend + EMA + RSI + optional EMA200/ADX scalp filters)
     bull_cond = (out["st_trend"] == 1) & (out["ema_fast"] > out["ema_slow"])
     bear_cond = (out["st_trend"] == -1) & (out["ema_fast"] < out["ema_slow"])
@@ -651,6 +626,34 @@ def compute_indicators(df: pd.DataFrame, params: SignalParams) -> pd.DataFrame:
                 signal[i] = "SELL"
 
     out["signal"] = signal
+
+    # Confluence confidence score (0-100) aligned with the actual BUY/SELL signal direction
+    # (falls back to Supertrend direction on HOLD bars for chart trend-strength display)
+    ema_bull = (out["ema_fast"] > out["ema_slow"]).to_numpy()
+    rsi_arr = out["rsi"].to_numpy()
+    atr_ratio_arr = atr_ratio.to_numpy()
+    confidence = np.zeros(n, dtype=np.int32)
+    for i in range(n):
+        sig_i = signal[i]
+        bull = True if sig_i == "BUY" else (False if sig_i == "SELL" else (trend[i] == 1))
+        st_aligned = (bull and trend[i] == 1) or ((not bull) and trend[i] == -1)
+        score = 35 if st_aligned else 0
+        if (bull and ema_bull[i]) or ((not bull) and (not ema_bull[i])):
+            score += 25
+        if bull and 45.0 <= rsi_arr[i] <= params.rsi_buy_max:
+            score += 20
+        elif (not bull) and params.rsi_sell_min <= rsi_arr[i] <= 55.0:
+            score += 20
+        elif (bull and rsi_arr[i] < 45.0) or ((not bull) and rsi_arr[i] > 55.0):
+            score += 10
+        if atr_ratio_arr[i] >= 0.95:
+            score += 10
+        if (bull and structure[i] in ("BULL_BOS", "BULL_CHOCH")) or (
+            (not bull) and structure[i] in ("BEAR_BOS", "BEAR_CHOCH")
+        ):
+            score += 10
+        confidence[i] = min(score, 100)
+    out["confidence"] = confidence
     return out
 
 

@@ -174,7 +174,9 @@ class BinanceFuturesDemoClient:
         try:
             self._signed_request("POST", "/fapi/v1/marginType", {"symbol": symbol, "marginType": margin_type})
         except RuntimeError as exc:
-            if "-4046" not in str(exc):  # -4046 = No need to change margin type
+            # -4046: already set; -4047/-4048/-4067: cannot change while open orders or position exist
+            msg = str(exc)
+            if not any(code in msg for code in ("-4046", "-4047", "-4048", "-4067")):
                 raise
         self._signed_request("POST", "/fapi/v1/leverage", {"symbol": symbol, "leverage": int(leverage)})
 

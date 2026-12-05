@@ -95,3 +95,41 @@ def test_pullback_engines_never_trade_against_ema200() -> None:
         sells = enr[enr["signal"] == "SELL"]
         assert (buys["close"] > buys["ema_200"]).all()
         assert (sells["close"] < sells["ema_200"]).all()
+
+
+def test_confidence_scores_against_actual_signal_direction() -> None:
+    # Build a steady downtrend with a brief sharp pullback bounce so cci_hook fires SELL
+    # while st_trend is temporarily +1 (BUY) — confidence must NOT award Supertrend +35 points.
+    n = 260
+    closes = np.linspace(50000.0, 44000.0, n)
+    # Create a counter-trend bounce near the end to flip Supertrend bullish, then hook down
+    for k, delta in enumerate([120, 260, 420, 620, 860, 1120, 1380, 1550, 1620, 1450, 1100]):
+        closes[235 + k] = closes[234] + delta
+    opens = np.roll(closes, 1)
+    opens[0] = closes[0]
+    highs = np.maximum(opens, closes) + 80.0
+    lows = np.minimum(opens, closes) - 80.0
+    times = [f"2026-12-01 {i // 60:02d}:{i % 60:02d}" for i in range(n)]
+    df = pd.DataFrame(
+        {
+            "time_str": times,
+            "open": opens,
+            "high": highs,
+            "low": lows,
+            "close": closes,
+            "tick_volume": np.full(n, 100.0),
+        }
+    )
+
+    enr = compute_indicators(df, SignalParams(strategy="cci_hook"))
+    sells = enr[enr["signal"] == "SELL"]
+    assert not sells.empty, "Expected at least one cci_hook SELL signal on bounce hook-down"
+    counter_st = sells[sells["st_trend"] == 1]
+    assert not counter_st.empty, "Expected SELL signal while Supertrend is still bullish"
+    # Without Supertrend +35 alignment, max possible confidence is 65 (< 70 gate)
+    assert (counter_st["confidence"] <= 65).all()
+
+    # Meanwhile aligned signals (trend strategy where signal always agrees with st_trend) still reach >= 70
+    enr_trend = compute_indicators(_make_sine_bars(240), SignalParams(strategy="trend"))
+    aligned = enr_trend[enr_trend["signal"].isin(["BUY", "SELL"])]
+    assert (aligned["confidence"] >= 70).any()
