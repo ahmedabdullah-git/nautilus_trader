@@ -291,11 +291,12 @@ class BinanceFuturesDemoClient:
 
 @dataclass(frozen=True)
 class BinanceBotConfig:
-    """Configuration for the Binance USD-M Futures Demo bot ($100 margin x 10x = $1,000 pos, 1:2 RR)."""
+    """Configuration for the Binance USD-M Futures Demo bot ($100 budget, fixed 0.01 BTC at 10x, 1:2 RR)."""
 
     symbol: str = "BTCUSDT"
     margin_usd: float = 100.0
     leverage: int = 10
+    fixed_qty: float | None = 0.01
     margin_type: str = "ISOLATED"
     max_drawdown_usd: float = 100.0
     poll_seconds: float = 2.0
@@ -404,10 +405,16 @@ class BinanceDemoLiveTrader:
         return df
 
     def compute_order_qty(self, price: float) -> float:
-        notional = self.bot_config.margin_usd * self.bot_config.leverage
-        if price <= 0 or notional < self.filters["minNotional"]:
-            raise ValueError(f"Invalid notional ${notional:.2f} or price {price}")
-        qty = round_step(notional / price, self.filters["stepSize"])
+        if price <= 0:
+            raise ValueError(f"Invalid price {price}")
+        if self.bot_config.fixed_qty is not None:
+            qty = round_step(self.bot_config.fixed_qty, self.filters["stepSize"])
+            notional = qty * price
+        else:
+            notional = self.bot_config.margin_usd * self.bot_config.leverage
+            qty = round_step(notional / price, self.filters["stepSize"])
+        if notional < self.filters["minNotional"]:
+            raise ValueError(f"Order notional ${notional:.2f} < minNotional ${self.filters['minNotional']:.2f}")
         if qty < self.filters["minQty"]:
             raise ValueError(f"Computed qty {qty} < minQty {self.filters['minQty']}")
         return qty
@@ -903,8 +910,12 @@ class BinanceDemoLiveTrader:
             )
 
         acct = self.client.get_account()
-        notional = round(self.bot_config.margin_usd * self.bot_config.leverage, 2)
-        est_qty = round_step(notional / max(tick["bid"], 1.0), self.filters["stepSize"])
+        est_qty = (
+            round_step(self.bot_config.fixed_qty, self.filters["stepSize"])
+            if self.bot_config.fixed_qty is not None
+            else round_step((self.bot_config.margin_usd * self.bot_config.leverage) / max(tick["bid"], 1.0), self.filters["stepSize"])
+        )
+        notional = round(est_qty * tick["bid"], 2)
         state = {
             "venue": "BINANCE_DEMO",
             "status": "HALTED" if self.halted_reason else "RUNNING",
@@ -981,9 +992,9 @@ class BinanceDemoLiveTrader:
         )
         print(
             f"[BinanceDemoTrader] Started on {self.bot_config.symbol} | "
-            f"Margin=${self.bot_config.margin_usd:.0f} x {self.bot_config.leverage}x "
-            f"(${self.bot_config.margin_usd * self.bot_config.leverage:.0f} pos) | "
-            f"MaxDD=${self.bot_config.max_drawdown_usd:.0f} | 24/7={not self.bot_config.weekday_only}",
+            f"Budget=${self.bot_config.margin_usd:.0f} | Qty={self.bot_config.fixed_qty} BTC | "
+            f"Lev={self.bot_config.leverage}x | MaxDD=${self.bot_config.max_drawdown_usd:.0f} | "
+            f"24/7={not self.bot_config.weekday_only}",
             flush=True,
         )
         try:
@@ -1012,6 +1023,7 @@ def main() -> None:
     parser.add_argument("--symbol", default="BTCUSDT")
     parser.add_argument("--margin-usd", type=float, default=100.0)
     parser.add_argument("--leverage", type=int, default=10)
+    parser.add_argument("--qty", type=float, default=0.01, help="Fixed BTC quantity per trade (0 to use margin*leverage)")
     parser.add_argument("--max-dd", type=float, default=100.0)
     parser.add_argument("--poll", type=float, default=2.0)
     parser.add_argument("--weekday-only", action="store_true", help="Skip Sat/Sun weekend entries")
@@ -1024,6 +1036,7 @@ def main() -> None:
         symbol=args.symbol,
         margin_usd=args.margin_usd,
         leverage=args.leverage,
+        fixed_qty=args.qty if args.qty > 0 else None,
         max_drawdown_usd=args.max_dd,
         poll_seconds=args.poll,
         weekday_only=args.weekday_only,

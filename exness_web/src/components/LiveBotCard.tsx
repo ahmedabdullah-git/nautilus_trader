@@ -112,10 +112,12 @@ export function LiveBotCard({ bot }: LiveBotCardProps) {
         <CardTitle className="flex items-center gap-2 text-amber-300">
           <Bot className="h-4 w-4" />
           {isBinance ? "Binance Demo Bot" : "Live Demo Bot"} · {bot.symbol} ($
-          {(bot.budgetUsd ?? 100).toFixed(0)}
+          {(bot.budgetUsd ?? 100).toFixed(0)} · {bot.lotSize ?? 0.01} {isBinance ? "BTC" : "lot"}
           {isBinance && bot.notionalUsd
-            ? ` margin · ${bot.leverage ?? 10}× ($${bot.notionalUsd.toFixed(0)} pos)`
-            : ` · ${bot.lotSize ?? 0.01} lot${bot.leverage ? ` · 1:${bot.leverage}` : ""}`}{" "}
+            ? ` · ${bot.leverage ?? 10}× ($${bot.notionalUsd.toFixed(0)} pos)`
+            : bot.leverage
+              ? ` · 1:${bot.leverage}`
+              : ""}{" "}
           · {bot.riskReward ?? "1:2"} RR)
         </CardTitle>
         <div className="flex flex-wrap items-center gap-2">

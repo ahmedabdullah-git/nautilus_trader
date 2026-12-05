@@ -103,16 +103,26 @@ def test_order_qty_and_rounding_for_100_margin_10x(tmp_path: Path) -> None:
     assert round_tick(42487.54, 0.1) == 42487.5
 
     client = FakeBinanceClient()
-    trader = BinanceDemoLiveTrader(
+    # Default fixed_qty=0.01 BTC (Exness-style sizing)
+    trader_fixed = BinanceDemoLiveTrader(
         client,  # type: ignore[arg-type]
-        BinanceBotConfig(margin_usd=100.0, leverage=10, guards=MarketGuardConfig(fetch_live_calendar=False)),
-        state_path=tmp_path / "b.json",
-        events_path=tmp_path / "b.jsonl",
+        BinanceBotConfig(margin_usd=100.0, leverage=10, fixed_qty=0.01, guards=MarketGuardConfig(fetch_live_calendar=False)),
+        state_path=tmp_path / "bf.json",
+        events_path=tmp_path / "bf.jsonl",
     )
-    trader.connect()
+    trader_fixed.connect()
     assert client.leverage_set == ("BTCUSDT", 10, "ISOLATED")
-    # $100 margin * 10x = $1,000 notional / $42,500 = 0.0235 BTC
-    assert trader.compute_order_qty(42500.0) == 0.0235
+    assert trader_fixed.compute_order_qty(42500.0) == 0.01
+
+    # Notional mode (fixed_qty=None): $100 margin * 10x = $1,000 / $42,500 = 0.0235 BTC
+    trader_notional = BinanceDemoLiveTrader(
+        client,  # type: ignore[arg-type]
+        BinanceBotConfig(margin_usd=100.0, leverage=10, fixed_qty=None, guards=MarketGuardConfig(fetch_live_calendar=False)),
+        state_path=tmp_path / "bn.json",
+        events_path=tmp_path / "bn.jsonl",
+    )
+    trader_notional.connect()
+    assert trader_notional.compute_order_qty(42500.0) == 0.0235
 
 
 def test_binance_entry_brackets_and_rule4c_exit(tmp_path: Path) -> None:
@@ -168,5 +178,6 @@ def test_binance_max_drawdown_halts_bot(tmp_path: Path) -> None:
     st = trader.step(now_utc=datetime(2026, 12, 5, 16, 0, tzinfo=timezone.utc))
     assert st["status"] == "HALTED"
     assert st["venue"] == "BINANCE_DEMO"
-    assert st["notionalUsd"] == 1000.0
+    assert st["lotSize"] == 0.01
+    assert st["notionalUsd"] == 425.0
     assert st["realizedPnlUsd"] == pytest.approx(-105.4, abs=0.01)
