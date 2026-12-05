@@ -31,11 +31,12 @@ export function LiveBotCard({ bot }: LiveBotCardProps) {
       <CardHeader className="flex-row flex-wrap items-center justify-between gap-2 space-y-0 pb-2">
         <CardTitle className="flex items-center gap-2 text-amber-300">
           <Bot className="h-4 w-4" />
-          Live Demo Bot · {bot.symbol} (${(bot.budgetUsd ?? 100).toFixed(0)} Allocation ·{" "}
-          {bot.lotSize ?? 0.01} lot)
+          Live Demo Bot · {bot.symbol} (${(bot.budgetUsd ?? 100).toFixed(0)} · {bot.lotSize ?? 0.01}{" "}
+          lot · {bot.riskReward ?? "1:2"} RR
+          {bot.leverage ? ` · 1:${bot.leverage}` : ""})
         </CardTitle>
         <div className="flex items-center gap-2">
-          <Badge variant="secondary">M15 VWAP · M5 Ichimoku · M1 Ichimoku</Badge>
+          <Badge variant="secondary">M15 VWAP · M5 Ichimoku · M1 VWAP (2×SL / 4×TP)</Badge>
           <Badge variant={bot.status === "RUNNING" ? "bull" : "bear"}>{bot.status}</Badge>
         </div>
       </CardHeader>

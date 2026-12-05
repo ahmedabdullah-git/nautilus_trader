@@ -37,9 +37,9 @@ class StrategySlot:
 
 
 DEFAULT_BTC_SLOTS: tuple[StrategySlot, ...] = (
-    StrategySlot(timeframe="M15", strategy="vwap_pullback", sl_atr_mult=2.0, tp_atr_mult=1.5),
-    StrategySlot(timeframe="M5", strategy="ichimoku_tenkan", sl_atr_mult=2.0, tp_atr_mult=1.5),
-    StrategySlot(timeframe="M1", strategy="ichimoku_tenkan", sl_atr_mult=2.0, tp_atr_mult=1.5),
+    StrategySlot(timeframe="M15", strategy="vwap_pullback", sl_atr_mult=2.0, tp_atr_mult=4.0),
+    StrategySlot(timeframe="M5", strategy="ichimoku_tenkan", sl_atr_mult=2.0, tp_atr_mult=4.0),
+    StrategySlot(timeframe="M1", strategy="vwap_pullback", sl_atr_mult=2.0, tp_atr_mult=4.0),
 )
 
 
@@ -295,6 +295,7 @@ class DemoLiveTrader:
                     self.last_bar_time[f"{slot.timeframe}:{slot.strategy}"] = int(rates[-1]["time"])
 
         tick = self.mt5.symbol_info_tick(self.bot_config.symbol)
+        acct = self.mt5.account_info()
         open_pos_list = [
             {
                 "ticket": int(p.ticket),
@@ -321,6 +322,8 @@ class DemoLiveTrader:
             "budgetUsd": self.bot_config.budget_usd,
             "maxDrawdownUsd": self.bot_config.max_drawdown_usd,
             "lotSize": self.bot_config.lot_size,
+            "leverage": int(getattr(acct, "leverage", 0)) if acct is not None else None,
+            "riskReward": "1:2",
             "allocatedEquityUsd": round(allocated_equity, 2),
             "realizedPnlUsd": round(realized_usd, 4),
             "floatingPnlUsd": round(floating_usd, 4),
