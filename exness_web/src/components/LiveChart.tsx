@@ -245,6 +245,7 @@ export function LiveChart({ data, liveCandle, openPosition, showStructure }: Liv
 
     const viewKey = `${data.symbol}-${data.timeframe}`;
     if (lastViewKeyRef.current !== viewKey) {
+      chart.priceScale("right").applyOptions({ autoScale: true });
       chart.timeScale().fitContent();
       lastViewKeyRef.current = viewKey;
     }

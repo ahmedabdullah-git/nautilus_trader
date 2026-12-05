@@ -393,7 +393,8 @@ export function App() {
           <Card>
             <CardContent className="p-2">
               <LiveChart
-                data={data}
+                key={symbol}
+                data={data && data.symbol === symbol ? data : null}
                 liveCandle={activeWsSnap?.liveCandle ?? null}
                 openPosition={liveOpenPosition}
                 showStructure={showStructure}
