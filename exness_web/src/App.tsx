@@ -307,7 +307,7 @@ export function App() {
               <Card>
                 <CardContent className="p-3">
                   <div className="text-[11px] uppercase tracking-wider text-muted-foreground">
-                    {pairMeta.label} Signal ({timeframe})
+                    {pairMeta.label} Signal ({data.timeframe})
                   </div>
                   <div className="mt-1 flex items-center gap-1.5 text-base font-bold">
                     {data.regime.trend === "BULL" ? (
@@ -387,8 +387,11 @@ export function App() {
 
               <Card>
                 <CardContent className="p-3">
-                  <div className="text-[11px] uppercase tracking-wider text-muted-foreground">
-                    Win Rate ({data.summary.totalSignals} signals)
+                  <div
+                    className="text-[11px] uppercase tracking-wider text-muted-foreground"
+                    title={`Every signal of this engine on the last ${data.summary.barsAnalyzed} ${data.timeframe} bars. The live bot's entry gates are not applied.`}
+                  >
+                    Win Rate ({data.timeframe} · {data.summary.totalSignals} signals)
                   </div>
                   <div className="mt-1 text-base font-bold">
                     {data.summary.winRatePct.toFixed(1)}%{" "}
