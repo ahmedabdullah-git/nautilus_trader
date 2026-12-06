@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 import hashlib
 import hmac
 import json
@@ -19,7 +20,6 @@ from urllib.request import Request, urlopen
 import pandas as pd
 
 from exness_mt5.live_trader import (
-    DEFAULT_BTC_SLOTS,
     ENGINE_SCORE_WEIGHT,
     StrategySlot,
     TF_SCORE_WEIGHT,
@@ -50,12 +50,34 @@ TF_TO_BINANCE_INTERVAL: dict[str, str] = {
     "H4": "4h",
 }
 
+TF_SECONDS: dict[str, int] = {"M1": 60, "M5": 300, "M15": 900, "M30": 1800, "H1": 3600, "H4": 14400}
+
 STRATEGY_LABELS: dict[str, str] = {
     "cci_hook": "CCI Hook",
     "alligator_aroon_adx": "Alligator + Aroon + ADX",
     "stoch_pullback": "Stoch Pullback",
     "vwap_pullback": "VWAP Pullback",
 }
+
+# Binance serves userTrades oldest-first, at most 1000 rows per request, and only for the 7 days
+# after startTime (a longer startTime..endTime span is refused with -4165). Windows stay a day
+# short of that so the local clock may differ from the exchange clock without hiding fills.
+USER_TRADES_PAGE_LIMIT = 1000
+USER_TRADES_WINDOW_MS = 6 * 24 * 3600 * 1000
+# Each poll re-reads this much history before the newest known fill, in case one is listed late
+USER_TRADES_OVERLAP_MS = 10 * 60 * 1000
+
+SL_BRACKET_ATTEMPTS = 3
+SL_BRACKET_RETRY_SECONDS = 0.5
+
+# Binance trades the M15 hook and the H4 Alligator. M1 is left out because its stop sits so close
+# to the entry that two taker fees average about 79% of the risk per trade, which takes a win rate
+# near 60% to break even at 1:2. The M5 Alligator is left out because it lost over 2020-2026 on
+# mainnet candles (profit factor 0.90), where the same engine on H4 gained in each of the 7 years.
+BINANCE_BTC_SLOTS: tuple[StrategySlot, ...] = (
+    StrategySlot(timeframe="M15", strategy="cci_hook", sl_atr_mult=2.0, tp_atr_mult=4.0),
+    StrategySlot(timeframe="H4", strategy="alligator_aroon_adx", sl_atr_mult=2.0, tp_atr_mult=4.0),
+)
 
 
 def load_binance_demo_credentials(env_path: Path = BINANCE_ENV_FILE) -> tuple[str, str, str]:
@@ -95,6 +117,11 @@ def round_tick(price: float, tick: float) -> float:
         return round(price, 2)
     decimals = max(0, -int(math.floor(math.log10(tick))))
     return round(round(price / tick) * tick, decimals)
+
+
+def fee_to_risk(price: float, atr: float, sl_atr_mult: float, taker_fee_rate: float) -> float:
+    """Worst-case round trip (taker in, taker out at the stop) as a share of the stop distance."""
+    return round((2.0 * taker_fee_rate * price) / (sl_atr_mult * atr), 4)
 
 
 class BinanceFuturesDemoClient:
@@ -241,14 +268,17 @@ class BinanceFuturesDemoClient:
         except Exception:
             pass
 
-    def get_user_trades(self, symbol: str, start_time_ms: int) -> list[dict[str, Any]]:
-        return list(
-            self._signed_request(
-                "GET",
-                "/fapi/v1/userTrades",
-                {"symbol": symbol, "startTime": start_time_ms, "limit": 200},
-            )
-        )
+    def get_user_trades(
+        self,
+        symbol: str,
+        start_time_ms: int,
+        end_time_ms: int | None = None,
+        limit: int = USER_TRADES_PAGE_LIMIT,
+    ) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {"symbol": symbol, "startTime": start_time_ms, "limit": limit}
+        if end_time_ms is not None:
+            params["endTime"] = end_time_ms
+        return list(self._signed_request("GET", "/fapi/v1/userTrades", params))
 
     def place_order(self, params: dict[str, Any]) -> dict[str, Any]:
         return self._signed_request("POST", "/fapi/v1/order", params)
@@ -304,16 +334,31 @@ class BinanceBotConfig:
     margin_type: str = "ISOLATED"
     max_drawdown_usd: float = 100.0
     poll_seconds: float = 2.0
-    weekday_only: bool = False  # 24/7 by default on Demo for immediate weekend testing
+    weekday_only: bool = True  # Skipping Sat/Sun entries improved both the 12-month and the 4-year backtest
     min_confidence: int = 70
     m15_boss_adx_min: float = 20.0
     require_m15_consensus_for_ltf: bool = True
     require_htf_macro_gate: bool = True
     ltf_loss_cooldown_minutes: int = 90
     exit_on_m15_ema200_breach: bool = True
+    # Rule 4c judges a trade on the M15 chart. A trade entered on one of these timeframes is left
+    # to its stop and target: on 2020-2026 candles the H4 slot lost with the rule and gained without it.
+    trend_exit_exempt_timeframes: tuple[str, ...] = ("H4",)
+    # Share of the quantity that an entry on a timeframe trades (1.0 when not listed). An H4 stop
+    # sits about five times as far from the entry as an M15 stop, so the H4 slot trades less.
+    qty_scale_by_timeframe: tuple[tuple[str, float], ...] = (("H4", 0.3),)
+    # A signal is only acted on this soon after its bar closed. After a restart the latest closed
+    # bar can be hours old, and the price is no longer the one the signal fired at.
+    max_signal_age_seconds: float = 120.0
     prefer_maker_entry: bool = True
     maker_wait_seconds: float = 2.5
-    slots: tuple[StrategySlot, ...] = DEFAULT_BTC_SLOTS
+    # A signal is skipped when a round trip at the taker rate would cost more than this share of
+    # its stop distance (None turns the cap off)
+    max_fee_to_risk: float | None = 0.25
+    # Mainnet USD-M taker rate at the base fee tier, which the cap was backtested with (the demo
+    # venue charges 0.04%)
+    taker_fee_rate: float = 0.0005
+    slots: tuple[StrategySlot, ...] = BINANCE_BTC_SLOTS
     guards: MarketGuardConfig = MarketGuardConfig(max_spread_price=25.0)
 
 
@@ -378,13 +423,15 @@ class BinanceDemoLiveTrader:
             "ema200": None,
             "barCloseTs": 0,
         }
-        self._htf_cache_bar_ts: int | None = None
+        self._htf_cache_bar_ts: tuple[int, int] | None = None
         self._htf_cache_macro: dict[str, Any] = {
             "side": "ANY",
             "h1Bias": "NEUTRAL",
             "h4Bias": "NEUTRAL",
         }
-        self._kline_cache: dict[str, tuple[float, pd.DataFrame]] = {}
+        self._kline_cache: dict[str, tuple[float, int, pd.DataFrame]] = {}
+        self._fills: dict[int, dict[str, Any]] = {}
+        self._fills_cursor_ms = self.started_at_ms - 60000
 
     def connect(self) -> None:
         self.filters = self.client.get_exchange_filters(self.bot_config.symbol)
@@ -405,21 +452,25 @@ class BinanceDemoLiveTrader:
     def _get_klines_cached(self, tf: str, limit: int = 260, ttl_sec: float = 8.0) -> pd.DataFrame:
         now = time.time()
         cached = self._kline_cache.get(tf)
-        if cached is not None and (now - cached[0]) < ttl_sec:
-            return cached[1]
+        # A cached frame only answers requests it is long enough for: a short frame must never
+        # stand in for the history the M15 consensus and the slot engines need
+        if cached is not None and (now - cached[0]) < ttl_sec and cached[1] >= limit:
+            df = cached[2]
+            return df if len(df) <= limit else df.tail(limit).reset_index(drop=True)
         df = self.client.get_closed_klines(self.bot_config.symbol, TF_TO_BINANCE_INTERVAL[tf], limit=limit)
         if not df.empty:
-            self._kline_cache[tf] = (now, df)
+            self._kline_cache[tf] = (now, limit, df)
         return df
 
-    def compute_order_qty(self, price: float) -> float:
+    def compute_order_qty(self, price: float, timeframe: str = "") -> float:
         if price <= 0:
             raise ValueError(f"Invalid price {price}")
+        scale = dict(self.bot_config.qty_scale_by_timeframe).get(timeframe, 1.0)
         if self.bot_config.fixed_qty is not None:
-            qty = round_step(self.bot_config.fixed_qty, self.filters["stepSize"])
+            qty = round_step(self.bot_config.fixed_qty * scale, self.filters["stepSize"])
             notional = qty * price
         else:
-            notional = self.bot_config.margin_usd * self.bot_config.leverage
+            notional = self.bot_config.margin_usd * self.bot_config.leverage * scale
             qty = round_step(notional / price, self.filters["stepSize"])
         if notional < self.filters["minNotional"]:
             raise ValueError(f"Order notional ${notional:.2f} < minNotional ${self.filters['minNotional']:.2f}")
@@ -464,11 +515,13 @@ class BinanceDemoLiveTrader:
         h1_df = self._get_klines_cached("H1", limit=260, ttl_sec=60.0)
         if h1_df.empty or len(h1_df) < 85:
             return self._htf_cache_macro
-        latest_h1_ts = int(h1_df["time"].iloc[-1])
-        if self._htf_cache_bar_ts == latest_h1_ts:
-            return self._htf_cache_macro
         h4_df = self._get_klines_cached("H4", limit=260, ttl_sec=120.0)
         if h4_df.empty or len(h4_df) < 85:
+            return self._htf_cache_macro
+        # Keyed on both frames: an H4 slot refreshes the shared H4 frame on its own schedule, so
+        # a new H4 bar can arrive without a new H1 bar
+        latest_bars = (int(h1_df["time"].iloc[-1]), int(h4_df["time"].iloc[-1]))
+        if self._htf_cache_bar_ts == latest_bars:
             return self._htf_cache_macro
 
         def _ema_close(frame: pd.DataFrame) -> tuple[float, float, float]:
@@ -484,7 +537,7 @@ class BinanceDemoLiveTrader:
         h1_bias = "BUY" if (h1_e50 > h1_e200 and h1_c > h1_e200) else ("SELL" if (h1_e50 < h1_e200 and h1_c < h1_e200) else "NEUTRAL")
         h4_bias = "BUY" if h4_c > h4_e200 else ("SELL" if h4_c < h4_e200 else "NEUTRAL")
         side = h1_bias if (h1_bias in ("BUY", "SELL") and h1_bias == h4_bias) else "NEUTRAL"
-        self._htf_cache_bar_ts = latest_h1_ts
+        self._htf_cache_bar_ts = latest_bars
         self._htf_cache_macro = {"side": side, "h1Bias": h1_bias, "h4Bias": h4_bias}
         return self._htf_cache_macro
 
@@ -544,11 +597,13 @@ class BinanceDemoLiveTrader:
             "strategy": slot.strategy,
             "side": sig,
             "barTime": str(last["time_str"]),
+            "barCloseTs": latest_ts + TF_SECONDS[slot.timeframe],
             "atr": atr,
             "slMult": slot.sl_atr_mult,
             "tpMult": slot.tp_atr_mult,
             "rsi": round(float(last["rsi"]), 1),
             "confidence": int(last["confidence"]),
+            "feeToRisk": fee_to_risk(float(last["close"]), atr, slot.sl_atr_mult, self.bot_config.taker_fee_rate),
         }
 
     def _select_best_signal(
@@ -566,6 +621,7 @@ class BinanceDemoLiveTrader:
             htf_macro=htf_macro,
             require_htf_macro_gate=self.bot_config.require_htf_macro_gate,
             require_m15_consensus_for_ltf=self.bot_config.require_m15_consensus_for_ltf,
+            max_fee_to_risk=self.bot_config.max_fee_to_risk,
         )
         return best
 
@@ -574,7 +630,7 @@ class BinanceDemoLiveTrader:
         side = signal_info["side"]
         close_side = "SELL" if side == "BUY" else "BUY"
         entry_ref = tick["bid"] if side == "BUY" else tick["ask"]
-        qty = self.compute_order_qty(entry_ref)
+        qty = self.compute_order_qty(entry_ref, str(signal_info["timeframe"]))
         tick_sz = self.filters["tickSize"]
 
         filled_order: dict[str, Any] | None = None
@@ -624,14 +680,26 @@ class BinanceDemoLiveTrader:
                     "side": side,
                     "type": "MARKET",
                     "quantity": f"{qty}",
+                    # The default ACK reply carries no fill price; RESULT returns the executed order
+                    "newOrderRespType": "RESULT",
                 }
             )
             order_mode = "MARKET"
 
         avg_px = float(filled_order.get("avgPrice") or 0.0)
+        exec_qty = float(filled_order.get("executedQty") or 0.0)
+        if avg_px <= 0 or exec_qty <= 0:
+            # No fill details in the reply: read the real entry from the position rather than
+            # anchoring SL/TP to the quote sampled before the order went out
+            try:
+                live_pos = self.client.get_position(sym)
+            except Exception:
+                live_pos = None
+            if live_pos is not None and live_pos["side"] == side:
+                avg_px = float(live_pos["entryPrice"])
+                exec_qty = float(live_pos["qty"])
         if avg_px <= 0:
             avg_px = tick["ask"] if side == "BUY" else tick["bid"]
-        exec_qty = float(filled_order.get("executedQty") or qty)
         if exec_qty <= 0:
             exec_qty = qty
 
@@ -639,9 +707,23 @@ class BinanceDemoLiveTrader:
         sl_px = round_tick(avg_px - float(signal_info["slMult"]) * atr if side == "BUY" else avg_px + float(signal_info["slMult"]) * atr, tick_sz)
         tp_px = round_tick(avg_px + float(signal_info["tpMult"]) * atr if side == "BUY" else avg_px - float(signal_info["tpMult"]) * atr, tick_sz)
 
+        # Record the trade before attaching brackets so the local SL/TP failsafe covers it from here on
+        self.active_trade_meta = {
+            "orderId": int(filled_order.get("orderId", 0)),
+            "timeframe": signal_info["timeframe"],
+            "strategy": signal_info["strategy"],
+            "side": side,
+            "entryPrice": avg_px,
+            "sl": sl_px,
+            "tp": tp_px,
+            "qty": exec_qty,
+            "openTs": int(time.time()),
+            "orderMode": order_mode,
+            "slBracket": False,
+        }
+
         # 3) Attach broker-side Reduce-Only Maker Limit TP + Mark-Price SL
         tp_ok = False
-        sl_ok = False
         try:
             self.client.place_order(
                 {
@@ -658,25 +740,21 @@ class BinanceDemoLiveTrader:
         except Exception as exc:
             self._log_event({"event": "BRACKET_TP_WARN", "error": str(exc)})
 
-        try:
-            self.client.place_stop_loss_order(sym, close_side, sl_px, exec_qty)
-            sl_ok = True
-        except Exception as exc:
-            self._log_event({"event": "BRACKET_SL_WARN", "error": str(exc)})
+        sl_ok = False
+        sl_error = ""
+        for attempt in range(SL_BRACKET_ATTEMPTS):
+            try:
+                self.client.place_stop_loss_order(sym, close_side, sl_px, exec_qty)
+                sl_ok = True
+                break
+            except Exception as exc:
+                sl_error = str(exc)
+                if attempt + 1 < SL_BRACKET_ATTEMPTS:
+                    time.sleep(SL_BRACKET_RETRY_SECONDS)
+        self.active_trade_meta["slBracket"] = sl_ok
+        if not sl_ok:
+            self._log_event({"event": "BRACKET_SL_WARN", "error": sl_error, "attempts": SL_BRACKET_ATTEMPTS})
 
-        now_ts = int(time.time())
-        self.active_trade_meta = {
-            "orderId": int(filled_order.get("orderId", 0)),
-            "timeframe": signal_info["timeframe"],
-            "strategy": signal_info["strategy"],
-            "side": side,
-            "entryPrice": avg_px,
-            "sl": sl_px,
-            "tp": tp_px,
-            "qty": exec_qty,
-            "openTs": now_ts,
-            "orderMode": order_mode,
-        }
         payload = {
             "event": "ORDER_FILLED",
             "venue": "BINANCE_DEMO",
@@ -692,6 +770,14 @@ class BinanceDemoLiveTrader:
             **signal_info,
         }
         self._log_event(payload)
+
+        if not sl_ok:
+            # Never hold a position guarded only by this poll loop: it stops during outages
+            self._close_position_now(
+                {"side": side, "qty": exec_qty, "markPrice": avg_px},
+                "NO_STOP_EXIT",
+                "bn-no-sl-flatten",
+            )
         return payload
 
     def _close_position_now(self, pos: dict[str, Any], event_name: str, reason: str, extra: dict[str, Any] | None = None) -> None:
@@ -720,35 +806,150 @@ class BinanceDemoLiveTrader:
         self._log_event(payload)
         self.active_trade_meta = None
 
+    def _sync_fills(self) -> list[dict[str, Any]]:
+        """Pull fills not yet in the local ledger and return every fill since the bot started.
+
+        History is walked forward in windows, each paged until it is exhausted; later polls
+        only re-read the recent past.
+        """
+        now_ms = int(time.time() * 1000)
+        start = self._fills_cursor_ms
+        newest_ms = 0
+        while True:
+            end = start + USER_TRADES_WINDOW_MS
+            final = end >= now_ms
+            # The final request carries no endTime: Binance then serves up to startTime + 7 days,
+            # which reaches the newest fill even when the local clock runs behind the exchange
+            page = self.client.get_user_trades(
+                self.bot_config.symbol,
+                start,
+                None if final else end,
+                USER_TRADES_PAGE_LIMIT,
+            )
+            for fill in page:
+                self._fills[int(fill["id"])] = fill
+                newest_ms = max(newest_ms, int(fill["time"]))
+            if len(page) >= USER_TRADES_PAGE_LIMIT:
+                # Truncated page: resume from its last fill (ids absorb the re-read rows)
+                last_ms = max(int(fill["time"]) for fill in page)
+                start = last_ms if last_ms > start else start + 1
+                continue
+            if final:
+                break
+            start = end
+        # Both bounds trail the exchange clock: fills carry exchange timestamps, and a full
+        # window back from local time stays in the past unless the local clock is days ahead
+        self._fills_cursor_ms = max(
+            self._fills_cursor_ms,
+            newest_ms - USER_TRADES_OVERLAP_MS,
+            now_ms - USER_TRADES_WINDOW_MS,
+        )
+        return list(self._fills.values())
+
     def _aggregate_closed_trades(self, user_trades: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], float, float]:
-        """Group Binance userTrades by closing orderId into clean closed trade rows with exact fees."""
-        by_order: dict[int, list[dict[str, Any]]] = {}
-        total_comm = 0.0
-        for t in user_trades:
-            total_comm += float(t.get("commission", 0.0))
-            rpnl = float(t.get("realizedPnl", 0.0))
-            if abs(rpnl) > 1e-9:
-                oid = int(t.get("orderId", 0))
-                by_order.setdefault(oid, []).append(t)
+        """Rebuild round trips from fills so each closed trade carries its entry and exit commissions.
+
+        Returns (closed rows newest first, realized PnL net of every commission paid, total commission).
+        """
+
+        zero = Decimal(0)
+
+        def _new_trade(direction: int, opened_ms: int) -> dict[str, Any]:
+            return {
+                "dir": direction,
+                "openQty": zero,
+                "openNotional": zero,
+                "closeQty": zero,
+                "closeNotional": zero,
+                "gross": zero,
+                "comm": zero,
+                "openedMs": opened_ms,
+                "closedMs": 0,
+                "closeOrderId": 0,
+            }
+
+        total_comm = zero
+        gross_sum = zero
+        done: list[dict[str, Any]] = []
+        orphans: dict[int, dict[str, Any]] = {}
+        cur: dict[str, Any] | None = None
+        pos = zero  # signed position rebuilt from the fills
+        for f in sorted(user_trades, key=lambda t: (int(t.get("time", 0)), int(t.get("id", 0)))):
+            qty = Decimal(str(f.get("qty", 0)))
+            price = Decimal(str(f.get("price", 0)))
+            comm = Decimal(str(f.get("commission", 0)))
+            rpnl = Decimal(str(f.get("realizedPnl", 0)))
+            direction = 1 if str(f.get("side", "")) == "BUY" else -1
+            t_ms = int(f.get("time", 0))
+            oid = int(f.get("orderId", 0))
+            total_comm += comm
+            gross_sum += rpnl
+            if qty <= 0:
+                continue
+
+            if cur is None and rpnl != 0:
+                # Exit of a position opened before the fills in view: its entry fee is out of reach
+                orphan = orphans.setdefault(oid, _new_trade(-direction, 0))
+                orphan["closeQty"] += qty
+                orphan["closeNotional"] += price * qty
+                orphan["gross"] += rpnl
+                orphan["comm"] += comm
+                orphan["closedMs"] = t_ms
+                orphan["closeOrderId"] = oid
+                continue
+
+            if cur is None:
+                cur = _new_trade(direction, t_ms)
+            if direction == cur["dir"]:
+                cur["openQty"] += qty
+                cur["openNotional"] += price * qty
+                cur["comm"] += comm
+                pos += direction * qty
+                continue
+
+            closed_qty = min(qty, abs(pos))
+            closing_comm = comm * closed_qty / qty
+            cur["closeQty"] += closed_qty
+            cur["closeNotional"] += price * closed_qty
+            cur["gross"] += rpnl
+            cur["comm"] += closing_comm
+            cur["closedMs"] = t_ms
+            cur["closeOrderId"] = oid
+            pos += direction * closed_qty
+            if pos == 0:
+                done.append(cur)
+                cur = None
+                if qty > closed_qty:
+                    # The fill carried the position through flat: its remainder opens the next trade
+                    cur = _new_trade(direction, t_ms)
+                    cur["openQty"] = qty - closed_qty
+                    cur["openNotional"] = price * (qty - closed_qty)
+                    cur["comm"] = comm - closing_comm
+                    pos = direction * (qty - closed_qty)
+        done.extend(orphans.values())
+        done.sort(key=lambda t: int(t["closedMs"]))
 
         # Map recent entry metadata in chronological order for TF/strategy attribution
         entry_events = [ev for ev in self.recent_events if ev.get("event") == "ORDER_FILLED"]
         closed_rows: list[dict[str, Any]] = []
-        realized_net_sum = 0.0
         budget = self.bot_config.margin_usd
 
-        for oid, fills in sorted(by_order.items(), key=lambda kv: int(kv[1][-1].get("time", 0))):
-            gross = sum(float(f.get("realizedPnl", 0.0)) for f in fills)
-            comm = sum(float(f.get("commission", 0.0)) for f in fills)
-            qty = sum(float(f.get("qty", 0.0)) for f in fills)
-            exit_px = sum(float(f.get("price", 0.0)) * float(f.get("qty", 0.0)) for f in fills) / max(qty, 1e-9)
-            close_ms = int(fills[-1].get("time", 0))
-            close_ts = close_ms // 1000
-            # Closing SELL means original trade was BUY
-            orig_side = "BUY" if str(fills[0].get("side", "")) == "SELL" else "SELL"
-            entry_px = exit_px - (gross / max(qty, 1e-9)) if orig_side == "BUY" else exit_px + (gross / max(qty, 1e-9))
+        for trade in done:
+            qty = float(trade["closeQty"])
+            gross = float(trade["gross"])
+            comm = float(trade["comm"])
+            exit_px = float(trade["closeNotional"] / trade["closeQty"])
+            close_ts = int(trade["closedMs"]) // 1000
+            orig_side = "BUY" if trade["dir"] > 0 else "SELL"
+            if trade["openQty"] > 0:
+                entry_px = float(trade["openNotional"] / trade["openQty"])
+                open_ts = int(trade["openedMs"]) // 1000
+            else:
+                # Entry fills out of view: back the entry price out of the realized PnL
+                entry_px = exit_px - trade["dir"] * gross / qty
+                open_ts = close_ts
+            oid = int(trade["closeOrderId"])
             net = gross - comm
-            realized_net_sum += net
 
             tf_label, strat_label = "", ""
             for ev in reversed(entry_events):
@@ -767,7 +968,7 @@ class BinanceDemoLiveTrader:
                     "volume": round(qty, 4),
                     "entryPrice": round(entry_px, 2),
                     "exitPrice": round(exit_px, 2),
-                    "openTime": datetime.fromtimestamp(close_ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M"),
+                    "openTime": datetime.fromtimestamp(open_ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M"),
                     "closeTime": datetime.fromtimestamp(close_ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M"),
                     "closeTs": close_ts,
                     "grossProfitUsd": round(gross, 4),
@@ -782,7 +983,7 @@ class BinanceDemoLiveTrader:
                 }
             )
         closed_rows.reverse()
-        return closed_rows, realized_net_sum, total_comm
+        return closed_rows, float(gross_sum - total_comm), float(total_comm)
 
     def _compute_ltf_cooldown_until(self, closed_rows: list[dict[str, Any]], now_utc: datetime) -> datetime | None:
         cooldown_min = self.bot_config.ltf_loss_cooldown_minutes
@@ -819,13 +1020,20 @@ class BinanceDemoLiveTrader:
             is_buy = pos["side"] == "BUY"
 
             closed_now = False
-            if sl_val > 0 and ((is_buy and mark <= sl_val) or ((not is_buy) and mark >= sl_val)):
+            if meta.get("slBracket") is False:
+                # Entry never got its exchange-side stop and the flatten did not go through: retry it
+                self._close_position_now(pos, "NO_STOP_EXIT", "bn-no-sl-flatten")
+                closed_now = True
+            elif sl_val > 0 and ((is_buy and mark <= sl_val) or ((not is_buy) and mark >= sl_val)):
                 self._close_position_now(pos, "LOCAL_SL_EXIT", "bn-sl-failsafe")
                 closed_now = True
             elif tp_val > 0 and ((is_buy and mark >= tp_val) or ((not is_buy) and mark <= tp_val)):
                 self._close_position_now(pos, "LOCAL_TP_EXIT", "bn-tp-failsafe")
                 closed_now = True
-            elif self.bot_config.exit_on_m15_ema200_breach:
+            elif (
+                self.bot_config.exit_on_m15_ema200_breach
+                and meta.get("timeframe") not in self.bot_config.trend_exit_exempt_timeframes
+            ):
                 m15_c = m15_consensus.get("close")
                 m15_e200 = m15_consensus.get("ema200")
                 bar_close_ts = int(m15_consensus.get("barCloseTs") or 0)
@@ -842,8 +1050,7 @@ class BinanceDemoLiveTrader:
             if closed_now:
                 pos = self.client.get_position(sym)
 
-        user_trades = self.client.get_user_trades(sym, self.started_at_ms - 60000)
-        closed_rows, realized_usd, total_comm = self._aggregate_closed_trades(user_trades)
+        closed_rows, realized_usd, total_comm = self._aggregate_closed_trades(self._sync_fills())
 
         floating_usd = float(pos["profitUsd"]) if pos is not None else 0.0
         total_pnl_usd = realized_usd + floating_usd
@@ -882,8 +1089,23 @@ class BinanceDemoLiveTrader:
             candidates: list[dict[str, Any]] = []
             for slot in self.bot_config.slots:
                 sig = self._evaluate_slot(slot)
-                if sig is not None:
-                    candidates.append(sig)
+                if sig is None:
+                    continue
+                age_seconds = now.timestamp() - float(sig["barCloseTs"])
+                if age_seconds > self.bot_config.max_signal_age_seconds:
+                    reason = f"Signal bar closed {age_seconds:.0f}s ago (limit {self.bot_config.max_signal_age_seconds:.0f}s)"
+                    snap = self.slot_snapshots.get(sig["slot"])
+                    if snap is not None:
+                        snap["status"] = "REJECTED"
+                        snap["reason"] = reason
+                    self._log_event({"event": "STALE_SIGNAL", "reason": reason, **sig})
+                    continue
+                candidates.append(sig)
+            if candidates:
+                # The cached H1 and H4 frames may predate the bar that just fired: gate it on fresh ones
+                self._kline_cache.pop("H1", None)
+                self._kline_cache.pop("H4", None)
+                htf_macro = self._get_htf_macro_bias()
             best, decision = evaluate_signal_candidates(
                 candidates,
                 min_confidence=self.bot_config.min_confidence,
@@ -892,6 +1114,7 @@ class BinanceDemoLiveTrader:
                 htf_macro=htf_macro,
                 require_htf_macro_gate=self.bot_config.require_htf_macro_gate,
                 require_m15_consensus_for_ltf=self.bot_config.require_m15_consensus_for_ltf,
+                max_fee_to_risk=self.bot_config.max_fee_to_risk,
             )
             if decision is not None:
                 rec = {"ts": datetime.now(tz=timezone.utc).isoformat(), **decision}
@@ -932,7 +1155,7 @@ class BinanceDemoLiveTrader:
                 )
             )
             for slot in self.bot_config.slots:
-                df = self._get_klines_cached(slot.timeframe, limit=10, ttl_sec=10.0)
+                df = self._get_klines_cached(slot.timeframe, limit=slot.bars, ttl_sec=10.0)
                 if not df.empty:
                     slot_key = f"{slot.timeframe}:{slot.strategy}"
                     latest_ts = int(df["time"].iloc[-1])
@@ -1016,6 +1239,7 @@ class BinanceDemoLiveTrader:
             "selectorStatus": {
                 "policy": "POLICY_D_MACRO",
                 "minConfidence": self.bot_config.min_confidence,
+                "maxFeeToRisk": self.bot_config.max_fee_to_risk,
                 "m15Consensus": m15_consensus["side"],
                 "m15Adx": m15_consensus["adx"],
                 "m15EmaBias": m15_consensus["emaBias"],
@@ -1097,7 +1321,18 @@ def main() -> None:
     parser.add_argument("--qty", type=float, default=0.01, help="Fixed BTC quantity per trade (0 to use margin*leverage)")
     parser.add_argument("--max-dd", type=float, default=100.0)
     parser.add_argument("--poll", type=float, default=2.0)
-    parser.add_argument("--weekday-only", action="store_true", help="Skip Sat/Sun weekend entries")
+    parser.add_argument(
+        "--weekday-only",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Skip Sat/Sun weekend entries (--no-weekday-only trades 24/7)",
+    )
+    parser.add_argument(
+        "--max-fee-risk",
+        type=float,
+        default=0.25,
+        help="Skip signals whose round-trip taker fees exceed this share of the stop distance (0 to disable)",
+    )
     parser.add_argument("--no-guards", action="store_true", help="Disable macro news blackout and spread/ATR circuit breaker")
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args()
@@ -1115,6 +1350,7 @@ def main() -> None:
         max_drawdown_usd=args.max_dd,
         poll_seconds=args.poll,
         weekday_only=args.weekday_only,
+        max_fee_to_risk=args.max_fee_risk if args.max_fee_risk > 0 else None,
         guards=MarketGuardConfig(
             enabled=not args.no_guards,
             max_spread_price=25.0,

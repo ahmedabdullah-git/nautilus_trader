@@ -70,6 +70,7 @@ def evaluate_signal_candidates(
     htf_macro: dict[str, Any] | None,
     require_htf_macro_gate: bool,
     require_m15_consensus_for_ltf: bool,
+    max_fee_to_risk: float | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """Compare all closed-bar candidates, record exact pass/reject/score reasons, and pick the best."""
     if not candidates:
@@ -102,6 +103,10 @@ def evaluate_signal_candidates(
                 rejects.append("ltf 90m cooldown")
             if require_m15_consensus_for_ltf and side != boss_side:
                 rejects.append(f"m15Boss={boss_side} (need {side})")
+        # Only a venue that can price a round trip attaches feeToRisk; other candidates are not capped
+        fee_to_risk = cand.get("feeToRisk")
+        if max_fee_to_risk is not None and fee_to_risk is not None and float(fee_to_risk) > max_fee_to_risk:
+            rejects.append(f"fees {float(fee_to_risk):.1%} of risk > {max_fee_to_risk:.1%}")
 
         meta_rows.append(
             {
