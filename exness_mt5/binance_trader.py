@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_right
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -70,6 +71,32 @@ USER_TRADES_OVERLAP_MS = 10 * 60 * 1000
 SL_BRACKET_ATTEMPTS = 3
 SL_BRACKET_RETRY_SECONDS = 0.5
 
+RECV_WINDOW_MS = 10000
+# Binance refuses a signed request that reaches it more than recvWindow after its timestamp, so an
+# order the exchange still does not know this long after its request failed will never exist
+ENTRY_SETTLE_SECONDS = RECV_WINDOW_MS / 1000.0 + 5.0
+ENTRY_CANCEL_ATTEMPTS = 3
+ENTRY_CANCEL_RETRY_SECONDS = 0.5
+ORDER_LIVE_STATUSES = ("NEW", "PARTIALLY_FILLED")
+# Binance documents -1006 and -1007 as "execution status unknown". -1000 (unknown error) and -1001
+# (internal error) are read the same way: looking an order up costs nothing, and taking a filled
+# order for a refused one leaves a position without a stop.
+UNKNOWN_OUTCOME_CODES = frozenset({-1000, -1001, -1006, -1007})
+
+# Funding is settled every few hours and the income request is a heavy one (weight 30), so the
+# exchange is asked for it this often rather than on every poll
+FUNDING_POLL_SECONDS = 600.0
+FUNDING_PAGE_LIMIT = 1000
+FUNDING_WINDOW_MS = 6 * 24 * 3600 * 1000
+# Each poll re-reads this much history before the present, which covers a payment that is listed
+# late and a local clock that runs ahead of the exchange's
+FUNDING_REREAD_MS = 24 * 3600 * 1000
+# Binance keeps income history for three months, so payments older than that cannot be read back
+FUNDING_HISTORY_MS = 89 * 24 * 3600 * 1000
+# Funding is charged up to 15 seconds off its nominal time: a payment this close to a trade's
+# open or close belongs to that trade when no trade was open at the nominal time
+FUNDING_MATCH_TOLERANCE_MS = 60 * 1000
+
 # Binance trades the M15 hook and the H4 Alligator. M1 is left out because its stop sits so close
 # to the entry that two taker fees average about 79% of the risk per trade, which takes a win rate
 # near 60% to break even at 1:2. The M5 Alligator is left out because it lost over 2020-2026 on
@@ -124,6 +151,56 @@ def fee_to_risk(price: float, atr: float, sl_atr_mult: float, taker_fee_rate: fl
     return round((2.0 * taker_fee_rate * price) / (sl_atr_mult * atr), 4)
 
 
+class BinanceRequestError(RuntimeError):
+    """An HTTP error reply from the exchange, with its HTTP status and Binance error code (0 if none)."""
+
+    def __init__(self, method: str, path: str, status: int, body: str) -> None:
+        super().__init__(f"Binance {method} {path} HTTP {status}: {body}")
+        self.status = status
+        self.code = 0
+        try:
+            self.code = int(json.loads(body)["code"])
+        except (ValueError, TypeError, KeyError):
+            pass
+
+
+class EntryOutcomeUnknown(RuntimeError):
+    """An entry order may be on the exchange in a state the bot does not know."""
+
+
+def order_was_refused(exc: Exception) -> bool:
+    """Tell whether the exchange answered an order request with a refusal, so that no order exists.
+
+    Every other failure leaves the outcome open: after a timeout, a dropped connection, HTTP 408,
+    a 5xx reply or one of Binance's "execution status unknown" error codes the exchange may have
+    executed the order without the answer arriving.
+    """
+    return (
+        isinstance(exc, BinanceRequestError)
+        and 400 <= exc.status < 500
+        and exc.status != 408
+        and exc.code not in UNKNOWN_OUTCOME_CODES
+    )
+
+
+def order_not_found(exc: Exception) -> bool:
+    """Tell whether an order lookup was answered with Binance's 'Order does not exist' (-2013)."""
+    return isinstance(exc, BinanceRequestError) and exc.code == -2013
+
+
+def executed_part(order: dict[str, Any] | None) -> tuple[Decimal, Decimal]:
+    """Return the (quantity, average price) an order has executed, both zero for no order or no fill."""
+    if order is None:
+        return Decimal(0), Decimal(0)
+    return Decimal(str(order.get("executedQty") or "0")), Decimal(str(order.get("avgPrice") or "0"))
+
+
+def entry_order_ids(event: dict[str, Any]) -> list[int]:
+    """Return the ids of the orders that opened the trade an ORDER_FILLED event records."""
+    ids = event.get("entryOrders") or [event.get("order")]
+    return [int(oid) for oid in ids if oid]
+
+
 class BinanceFuturesDemoClient:
     """Thin signed REST client strictly locked to Binance Futures Demo / Testnet."""
 
@@ -161,7 +238,7 @@ class BinanceFuturesDemoClient:
         self._sync_time()
         payload = dict(params or {})
         payload["timestamp"] = int(time.time() * 1000) + self._time_offset_ms
-        payload["recvWindow"] = 10000
+        payload["recvWindow"] = RECV_WINDOW_MS
         qs = urlencode(payload)
         sig = hmac.new(self.api_secret.encode("utf-8"), qs.encode("utf-8"), hashlib.sha256).hexdigest()
         url = f"{self.base_url}{path}?{qs}&signature={sig}"
@@ -178,7 +255,7 @@ class BinanceFuturesDemoClient:
                 return json.loads(resp.read().decode("utf-8"))
         except HTTPError as exc:
             body = exc.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"Binance {method} {path} HTTP {exc.code}: {body}") from exc
+            raise BinanceRequestError(method, path, exc.code, body) from exc
 
     def get_exchange_filters(self, symbol: str) -> dict[str, float]:
         info = self._public_get("/fapi/v1/exchangeInfo")
@@ -280,6 +357,18 @@ class BinanceFuturesDemoClient:
             params["endTime"] = end_time_ms
         return list(self._signed_request("GET", "/fapi/v1/userTrades", params))
 
+    def get_funding_income(
+        self,
+        symbol: str,
+        start_time_ms: int,
+        end_time_ms: int | None = None,
+        limit: int = FUNDING_PAGE_LIMIT,
+    ) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {"symbol": symbol, "incomeType": "FUNDING_FEE", "startTime": start_time_ms, "limit": limit}
+        if end_time_ms is not None:
+            params["endTime"] = end_time_ms
+        return list(self._signed_request("GET", "/fapi/v1/income", params))
+
     def place_order(self, params: dict[str, Any]) -> dict[str, Any]:
         return self._signed_request("POST", "/fapi/v1/order", params)
 
@@ -318,6 +407,9 @@ class BinanceFuturesDemoClient:
 
     def get_order(self, symbol: str, order_id: int) -> dict[str, Any]:
         return self._signed_request("GET", "/fapi/v1/order", {"symbol": symbol, "orderId": order_id})
+
+    def get_order_by_client_id(self, symbol: str, client_order_id: str) -> dict[str, Any]:
+        return self._signed_request("GET", "/fapi/v1/order", {"symbol": symbol, "origClientOrderId": client_order_id})
 
     def cancel_order(self, symbol: str, order_id: int) -> dict[str, Any]:
         return self._signed_request("DELETE", "/fapi/v1/order", {"symbol": symbol, "orderId": order_id})
@@ -388,6 +480,8 @@ class BinanceDemoLiveTrader:
         self.recent_decisions: list[dict[str, Any]] = []
         self.slot_snapshots: dict[str, dict[str, Any]] = {}
         self.active_trade_meta: dict[str, Any] | None = None
+        # An entry whose orders have gone out but whose fill is not yet bracketed and recorded
+        self.pending_entry: dict[str, Any] | None = None
         if self.state_path.is_file():
             try:
                 prev = json.loads(self.state_path.read_text(encoding="utf-8"))
@@ -401,6 +495,12 @@ class BinanceDemoLiveTrader:
                     self.recent_decisions = list(reversed(prev["recentDecisions"]))[-30:]
                 if isinstance(prev.get("activeTradeMeta"), dict):
                     self.active_trade_meta = prev["activeTradeMeta"]
+                if isinstance(prev.get("pendingEntry"), dict):
+                    self.pending_entry = prev["pendingEntry"]
+                    # Which of its orders went out is not known after a restart, and one may still
+                    # be on its way: look both up, and rule neither out before a full window from now
+                    for sent_key in ("makerSentTs", "marketSentTs"):
+                        self.pending_entry[sent_key] = time.time()
             except Exception:
                 pass
 
@@ -432,6 +532,32 @@ class BinanceDemoLiveTrader:
         self._kline_cache: dict[str, tuple[float, int, pd.DataFrame]] = {}
         self._fills: dict[int, dict[str, Any]] = {}
         self._fills_cursor_ms = self.started_at_ms - 60000
+        self._funding: dict[int, dict[str, Any]] = {}
+        self._funding_cursor_ms = self.started_at_ms - 60000
+        self._funding_next_poll = 0.0
+        self._funding_warned = False
+        self._entry_labels = self._load_entry_labels()
+
+    def _load_entry_labels(self) -> dict[int, tuple[str, str]]:
+        """Map each entry order id in the event log to the timeframe and strategy that sent it.
+
+        The log is the one lasting record of which slot opened a trade: a trade can stay open for
+        days, long after its entry has left the short list of recent events.
+        """
+        labels: dict[int, tuple[str, str]] = {}
+        if not self.events_path.is_file():
+            return labels
+        with self.events_path.open(encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if '"ORDER_FILLED"' not in line:
+                    continue
+                try:
+                    event = json.loads(line)
+                    for oid in entry_order_ids(event):
+                        labels[oid] = (str(event.get("timeframe", "")), str(event.get("strategy", "")))
+                except (ValueError, TypeError, AttributeError):
+                    continue
+        return labels
 
     def connect(self) -> None:
         self.filters = self.client.get_exchange_filters(self.bot_config.symbol)
@@ -462,16 +588,19 @@ class BinanceDemoLiveTrader:
             self._kline_cache[tf] = (now, limit, df)
         return df
 
-    def compute_order_qty(self, price: float, timeframe: str = "") -> float:
-        if price <= 0:
-            raise ValueError(f"Invalid price {price}")
+    def _sized_qty(self, price: float, timeframe: str = "") -> tuple[float, float]:
+        """Return the (quantity, notional) an entry on `timeframe` is sized at, before the exchange minimums."""
         scale = dict(self.bot_config.qty_scale_by_timeframe).get(timeframe, 1.0)
         if self.bot_config.fixed_qty is not None:
             qty = round_step(self.bot_config.fixed_qty * scale, self.filters["stepSize"])
-            notional = qty * price
-        else:
-            notional = self.bot_config.margin_usd * self.bot_config.leverage * scale
-            qty = round_step(notional / price, self.filters["stepSize"])
+            return qty, qty * price
+        notional = self.bot_config.margin_usd * self.bot_config.leverage * scale
+        return round_step(notional / price, self.filters["stepSize"]), notional
+
+    def compute_order_qty(self, price: float, timeframe: str = "") -> float:
+        if price <= 0:
+            raise ValueError(f"Invalid price {price}")
+        qty, notional = self._sized_qty(price, timeframe)
         if notional < self.filters["minNotional"]:
             raise ValueError(f"Order notional ${notional:.2f} < minNotional ${self.filters['minNotional']:.2f}")
         if qty < self.filters["minQty"]:
@@ -625,70 +754,47 @@ class BinanceDemoLiveTrader:
         )
         return best
 
-    def _place_entry_and_brackets(self, signal_info: dict[str, Any], tick: dict[str, float]) -> dict[str, Any]:
+    def _place_entry_and_brackets(self, signal_info: dict[str, Any], tick: dict[str, float]) -> dict[str, Any] | None:
+        """Enter on a signal and bracket the fill. Returns the fill record, or None when nothing filled."""
         sym = self.bot_config.symbol
         side = signal_info["side"]
-        close_side = "SELL" if side == "BUY" else "BUY"
         entry_ref = tick["bid"] if side == "BUY" else tick["ask"]
         qty = self.compute_order_qty(entry_ref, str(signal_info["timeframe"]))
-        tick_sz = self.filters["tickSize"]
+        stamp = int(time.time() * 1000)
 
-        filled_order: dict[str, Any] | None = None
-        order_mode = "MARKET"
+        # Written down before an order goes out: if a reply is lost, the orders can still be found
+        # under these ids and their fill bracketed, in this run or after a restart
+        pending: dict[str, Any] = {
+            "signal": dict(signal_info),
+            "qty": qty,
+            "makerClientOrderId": f"nbot-{stamp}-m" if self.bot_config.prefer_maker_entry else None,
+            "marketClientOrderId": f"nbot-{stamp}-t",
+            "makerSentTs": None,
+            "marketSentTs": None,
+            "createdTs": time.time(),
+        }
+        self.pending_entry = pending
+        self._store_pending_entry()
+        try:
+            maker, market = self._send_entry_orders(pending, side, qty, tick)
+        except Exception as exc:
+            if order_was_refused(exc):
+                # The exchange turned the entry down with nothing executed: there is nothing to settle
+                self.pending_entry = None
+                raise
+            self._log_event({"event": "ENTRY_UNCONFIRMED", "error": str(exc), **signal_info})
+            record = self._reconcile_pending_entry()
+            if self.pending_entry is not None:
+                raise
+            return record
 
-        # 1) Try Post-Only Maker limit entry first (0.02% fee instead of 0.05% taker)
-        if self.bot_config.prefer_maker_entry:
-            limit_px = round_tick(tick["bid"] if side == "BUY" else tick["ask"], tick_sz)
-            try:
-                lim = self.client.place_order(
-                    {
-                        "symbol": sym,
-                        "side": side,
-                        "type": "LIMIT",
-                        "timeInForce": "GTX",
-                        "quantity": f"{qty}",
-                        "price": f"{limit_px}",
-                    }
-                )
-                oid = int(lim["orderId"])
-                deadline = time.time() + self.bot_config.maker_wait_seconds
-                while time.time() < deadline:
-                    st = self.client.get_order(sym, oid)
-                    if st.get("status") == "FILLED":
-                        filled_order = st
-                        order_mode = "MAKER_LIMIT"
-                        break
-                    if st.get("status") in ("CANCELED", "EXPIRED", "REJECTED"):
-                        break
-                    time.sleep(0.4)
-                if filled_order is None:
-                    try:
-                        self.client.cancel_order(sym, oid)
-                    except Exception:
-                        st = self.client.get_order(sym, oid)
-                        if st.get("status") == "FILLED":
-                            filled_order = st
-                            order_mode = "MAKER_LIMIT"
-            except Exception:
-                pass
-
-        # 2) Fallback to MARKET if Post-Only limit did not fill in window
-        if filled_order is None:
-            filled_order = self.client.place_order(
-                {
-                    "symbol": sym,
-                    "side": side,
-                    "type": "MARKET",
-                    "quantity": f"{qty}",
-                    # The default ACK reply carries no fill price; RESULT returns the executed order
-                    "newOrderRespType": "RESULT",
-                }
-            )
-            order_mode = "MARKET"
-
-        avg_px = float(filled_order.get("avgPrice") or 0.0)
-        exec_qty = float(filled_order.get("executedQty") or 0.0)
-        if avg_px <= 0 or exec_qty <= 0:
+        maker_qty, maker_px = executed_part(maker)
+        market_qty, market_px = executed_part(market)
+        filled_qty = maker_qty + market_qty
+        exec_qty = float(filled_qty)
+        avg_px = float((maker_qty * maker_px + market_qty * market_px) / filled_qty) if filled_qty > 0 else 0.0
+        market_unreported = market is not None and (market_qty <= 0 or market_px <= 0)
+        if avg_px <= 0 or exec_qty <= 0 or market_unreported:
             # No fill details in the reply: read the real entry from the position rather than
             # anchoring SL/TP to the quote sampled before the order went out
             try:
@@ -698,18 +804,240 @@ class BinanceDemoLiveTrader:
             if live_pos is not None and live_pos["side"] == side:
                 avg_px = float(live_pos["entryPrice"])
                 exec_qty = float(live_pos["qty"])
+            elif market_unreported:
+                # The MARKET order's share is not known: assume the quantity sent was filled
+                exec_qty = 0.0
         if avg_px <= 0:
             avg_px = tick["ask"] if side == "BUY" else tick["bid"]
         if exec_qty <= 0:
             exec_qty = qty
 
+        entry_orders: list[tuple[str, dict[str, Any]]] = []
+        if maker is not None and maker_qty > 0:
+            entry_orders.append(("MAKER_LIMIT", maker))
+        if market is not None:
+            entry_orders.append(("MARKET", market))
+        return self._bracket_and_record_entry(
+            signal_info,
+            avg_px,
+            exec_qty,
+            [int(order.get("orderId", 0)) for _, order in entry_orders],
+            "+".join(mode for mode, _ in entry_orders),
+        )
+
+    def _send_entry_orders(
+        self,
+        pending: dict[str, Any],
+        side: str,
+        qty: float,
+        tick: dict[str, float],
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """Send the maker-first entry and return the final (maker, market) orders, None for one not placed.
+
+        Raises `EntryOutcomeUnknown` whenever an order may be on the exchange in a state the bot
+        does not know, and the exchange's own error when it refused the entry with nothing executed.
+        """
+        sym = self.bot_config.symbol
+        maker: dict[str, Any] | None = None
+
+        # 1) Try Post-Only Maker limit entry first (0.02% fee instead of 0.05% taker)
+        if pending["makerClientOrderId"] is not None:
+            limit_px = round_tick(tick["bid"] if side == "BUY" else tick["ask"], self.filters["tickSize"])
+            pending["makerSentTs"] = time.time()
+            try:
+                maker = self.client.place_order(
+                    {
+                        "symbol": sym,
+                        "side": side,
+                        "type": "LIMIT",
+                        "timeInForce": "GTX",
+                        "quantity": f"{qty}",
+                        "price": f"{limit_px}",
+                        "newClientOrderId": pending["makerClientOrderId"],
+                    }
+                )
+            except Exception as exc:
+                if not order_was_refused(exc):
+                    # The request can still reach the exchange for a receive window from now
+                    pending["makerSentTs"] = time.time()
+                    raise EntryOutcomeUnknown(
+                        f"Maker entry order {pending['makerClientOrderId']} may be on the exchange: {exc}"
+                    ) from exc
+                # Refused, as a post-only order is when its price would cross the book
+                pending["makerSentTs"] = None
+            if maker is not None:
+                maker = self._await_maker_fill(maker)
+        maker_qty, _ = executed_part(maker)
+
+        # 2) MARKET order for whatever the maker order left unfilled. After a partial maker fill the
+        #    rest is only sent when it is an order the exchange accepts on its own.
+        remaining = round_step(float(Decimal(str(qty)) - maker_qty), self.filters["stepSize"])
+        quote = tick["ask"] if side == "BUY" else tick["bid"]
+        market: dict[str, Any] | None = None
+        if maker_qty == 0 or (remaining >= self.filters["minQty"] and remaining * quote >= self.filters["minNotional"]):
+            pending["marketSentTs"] = time.time()
+            try:
+                market = self.client.place_order(
+                    {
+                        "symbol": sym,
+                        "side": side,
+                        "type": "MARKET",
+                        "quantity": f"{remaining}",
+                        # The default ACK reply carries no fill price; RESULT returns the executed order
+                        "newOrderRespType": "RESULT",
+                        "newClientOrderId": pending["marketClientOrderId"],
+                    }
+                )
+            except Exception as exc:
+                if not order_was_refused(exc):
+                    pending["marketSentTs"] = time.time()
+                    raise EntryOutcomeUnknown(
+                        f"Market entry order {pending['marketClientOrderId']} may be on the exchange: {exc}"
+                    ) from exc
+                pending["marketSentTs"] = None
+                if maker_qty == 0:
+                    raise
+                # The part the maker order filled stands as the entry
+                self._log_event({"event": "ENTRY_TOPUP_WARN", "error": str(exc), "filledQty": float(maker_qty)})
+        return maker, market
+
+    def _await_maker_fill(self, order: dict[str, Any]) -> dict[str, Any]:
+        """Give a resting maker entry its window to fill, then take it off the book. Returns its final state."""
+        sym = self.bot_config.symbol
+        oid = int(order["orderId"])
+        deadline = time.time() + self.bot_config.maker_wait_seconds
+        while time.time() < deadline:
+            try:
+                state = self.client.get_order(sym, oid)
+            except Exception:
+                # A missed poll is not an answer: the order is settled below whatever its state
+                state = None
+            if state is not None and state.get("status") not in ORDER_LIVE_STATUSES:
+                return state
+            time.sleep(0.4)
+        return self._settle_entry_order(oid)
+
+    def _settle_entry_order(self, order_id: int) -> dict[str, Any]:
+        """Take an entry order off the book and return its final state, with whatever it executed.
+
+        Raises `EntryOutcomeUnknown` when the order cannot be shown to be off the book: no other
+        entry order may go out while this one can still fill.
+        """
+        sym = self.bot_config.symbol
+        error: Exception | None = None
+        for attempt in range(ENTRY_CANCEL_ATTEMPTS):
+            try:
+                canceled = self.client.cancel_order(sym, order_id)
+                # A reply that shows the order cancelled with nothing executed needs no second look
+                if canceled.get("status") == "CANCELED" and canceled.get("executedQty") is not None and executed_part(canceled)[0] == 0:
+                    return canceled
+            except Exception as exc:
+                # Refused once the order has filled or expired, or the reply was lost: the read below tells
+                error = exc
+            try:
+                state = self.client.get_order(sym, order_id)
+                if state.get("status") not in ORDER_LIVE_STATUSES:
+                    return state
+            except Exception as exc:
+                error = exc
+            if attempt + 1 < ENTRY_CANCEL_ATTEMPTS:
+                time.sleep(ENTRY_CANCEL_RETRY_SECONDS)
+        raise EntryOutcomeUnknown(f"Entry order {order_id} could not be confirmed off the book: {error}") from error
+
+    def _reconcile_pending_entry(self) -> dict[str, Any] | None:
+        """Settle an entry whose orders were left in an unknown state.
+
+        Orders still resting are taken off the book, and whatever executed is bracketed and recorded
+        like any other entry. Returns that fill record, or None. The entry stays pending while the
+        exchange cannot yet rule an order out, and no new entry is taken until it is settled.
+        """
+        pending = self.pending_entry
+        if pending is None:
+            return None
+        sym = self.bot_config.symbol
+        signal_info = dict(pending["signal"])
+        executed: list[tuple[str, int]] = []
+        for leg, mode in (("maker", "MAKER_LIMIT"), ("market", "MARKET")):
+            client_order_id = pending.get(f"{leg}ClientOrderId")
+            sent_ts = pending.get(f"{leg}SentTs")
+            if client_order_id is None or sent_ts is None:
+                continue  # never sent, or refused by the exchange
+            try:
+                state = self.client.get_order_by_client_id(sym, str(client_order_id))
+            except BinanceRequestError as exc:
+                if not order_not_found(exc):
+                    raise
+                if time.time() - float(sent_ts) < ENTRY_SETTLE_SECONDS:
+                    return None  # the request may still reach the exchange: too early to rule the order out
+                continue
+            if state.get("status") in ORDER_LIVE_STATUSES:
+                state = self._settle_entry_order(int(state["orderId"]))
+            if executed_part(state)[0] > 0:
+                executed.append((mode, int(state["orderId"])))
+
+        order_ids = [oid for _, oid in executed]
+        if not executed:
+            self._log_event({"event": "ENTRY_NOT_FILLED", "reason": "No entry order executed", **signal_info})
+            self.pending_entry = None
+            return None
+        pos = self.client.get_position(sym)
+        if pos is None or pos["side"] != signal_info["side"]:
+            if pos is None:
+                # A bracket left by an interrupted attempt has nothing to protect any more, and must
+                # not be on the book when a later position is opened
+                self.client.cancel_all_open_orders(sym)
+            reason = "The position its orders opened is no longer open"
+            self._log_event({"event": "ENTRY_ALREADY_CLOSED", "reason": reason, "entryOrders": order_ids, **signal_info})
+            self.pending_entry = None
+            return None
+        # Anything left of an earlier attempt to bracket this fill goes before the brackets are attached
+        self.client.cancel_all_open_orders(sym)
+        return self._bracket_and_record_entry(
+            signal_info,
+            float(pos["entryPrice"]),
+            float(pos["qty"]),
+            order_ids,
+            "+".join(mode for mode, _ in executed),
+            recovered=True,
+        )
+
+    def _store_pending_entry(self) -> None:
+        """Put the pending entry into the state file at once, so that a restart can still settle it."""
+        state: Any = None
+        if self.state_path.is_file():
+            try:
+                state = json.loads(self.state_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                state = None
+        if not isinstance(state, dict):
+            state = {}
+        state["pendingEntry"] = self.pending_entry
+        state["activeTradeMeta"] = self.active_trade_meta
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        self.state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+    def _bracket_and_record_entry(
+        self,
+        signal_info: dict[str, Any],
+        avg_px: float,
+        exec_qty: float,
+        order_ids: list[int],
+        order_mode: str,
+        recovered: bool = False,
+    ) -> dict[str, Any]:
+        """Attach the stop and the target to a filled entry and record the trade."""
+        sym = self.bot_config.symbol
+        side = signal_info["side"]
+        close_side = "SELL" if side == "BUY" else "BUY"
+        tick_sz = self.filters["tickSize"]
         atr = float(signal_info["atr"])
         sl_px = round_tick(avg_px - float(signal_info["slMult"]) * atr if side == "BUY" else avg_px + float(signal_info["slMult"]) * atr, tick_sz)
         tp_px = round_tick(avg_px + float(signal_info["tpMult"]) * atr if side == "BUY" else avg_px - float(signal_info["tpMult"]) * atr, tick_sz)
 
         # Record the trade before attaching brackets so the local SL/TP failsafe covers it from here on
         self.active_trade_meta = {
-            "orderId": int(filled_order.get("orderId", 0)),
+            "orderId": order_ids[0],
+            "entryOrderIds": order_ids,
             "timeframe": signal_info["timeframe"],
             "strategy": signal_info["strategy"],
             "side": side,
@@ -721,6 +1049,10 @@ class BinanceDemoLiveTrader:
             "orderMode": order_mode,
             "slBracket": False,
         }
+        self.pending_entry = None
+        for oid in order_ids:
+            if oid:
+                self._entry_labels[oid] = (str(signal_info["timeframe"]), str(signal_info["strategy"]))
 
         # 3) Attach broker-side Reduce-Only Maker Limit TP + Mark-Price SL
         tp_ok = False
@@ -758,7 +1090,9 @@ class BinanceDemoLiveTrader:
         payload = {
             "event": "ORDER_FILLED",
             "venue": "BINANCE_DEMO",
-            "order": int(filled_order.get("orderId", 0)),
+            "order": order_ids[0],
+            "entryOrders": order_ids,
+            "recovered": recovered,
             "orderMode": order_mode,
             "price": avg_px,
             "qty": exec_qty,
@@ -846,10 +1180,57 @@ class BinanceDemoLiveTrader:
         )
         return list(self._fills.values())
 
-    def _aggregate_closed_trades(self, user_trades: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], float, float]:
-        """Rebuild round trips from fills so each closed trade carries its entry and exit commissions.
+    def _sync_funding(self) -> list[dict[str, Any]]:
+        """Return every funding payment since the bot started, oldest first.
 
-        Returns (closed rows newest first, realized PnL net of every commission paid, total commission).
+        The exchange is asked for new payments at most once per `FUNDING_POLL_SECONDS`. Funding is
+        not what keeps a position safe, so a failed request does not fail the poll: the payments
+        known so far stand and the request is repeated at the next interval.
+        """
+        now = time.time()
+        if now >= self._funding_next_poll:
+            self._funding_next_poll = now + FUNDING_POLL_SECONDS
+            try:
+                self._pull_funding(int(now * 1000))
+                self._funding_warned = False
+            except Exception as exc:
+                if not self._funding_warned:
+                    self._funding_warned = True
+                    self._log_event({"event": "FUNDING_SYNC_WARN", "error": str(exc)})
+        return sorted(self._funding.values(), key=lambda row: int(row["time"]))
+
+    def _pull_funding(self, now_ms: int) -> None:
+        """Walk the funding history forward from the cursor, as `_sync_fills` does for fills."""
+        start = max(self._funding_cursor_ms, now_ms - FUNDING_HISTORY_MS)
+        while True:
+            end = start + FUNDING_WINDOW_MS
+            final = end >= now_ms
+            page = self.client.get_funding_income(
+                self.bot_config.symbol,
+                start,
+                None if final else end,
+                FUNDING_PAGE_LIMIT,
+            )
+            for row in page:
+                self._funding[int(row["tranId"])] = row
+            if len(page) >= FUNDING_PAGE_LIMIT:
+                last_ms = max(int(row["time"]) for row in page)
+                start = last_ms if last_ms > start else start + 1
+                continue
+            if final:
+                break
+            start = end
+        self._funding_cursor_ms = max(self._funding_cursor_ms, now_ms - FUNDING_REREAD_MS)
+
+    def _aggregate_closed_trades(
+        self,
+        user_trades: list[dict[str, Any]],
+        funding: list[dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]], float, float, float]:
+        """Rebuild round trips from fills so each closed trade carries its commissions and its funding.
+
+        Returns (closed rows newest first, realized PnL net of every commission and funding payment,
+        total commission, total funding with payments made negative).
         """
 
         zero = Decimal(0)
@@ -863,9 +1244,11 @@ class BinanceDemoLiveTrader:
                 "closeNotional": zero,
                 "gross": zero,
                 "comm": zero,
+                "funding": zero,
                 "openedMs": opened_ms,
                 "closedMs": 0,
                 "closeOrderId": 0,
+                "openOrderIds": [],
             }
 
         total_comm = zero
@@ -904,6 +1287,8 @@ class BinanceDemoLiveTrader:
                 cur["openQty"] += qty
                 cur["openNotional"] += price * qty
                 cur["comm"] += comm
+                if oid not in cur["openOrderIds"]:
+                    cur["openOrderIds"].append(oid)
                 pos += direction * qty
                 continue
 
@@ -925,12 +1310,34 @@ class BinanceDemoLiveTrader:
                     cur["openQty"] = qty - closed_qty
                     cur["openNotional"] = price * (qty - closed_qty)
                     cur["comm"] = comm - closing_comm
+                    cur["openOrderIds"] = [oid]
                     pos = direction * (qty - closed_qty)
+
+        # Each funding payment goes to the trade that was open when it was charged. Trades follow one
+        # another, so they are already in the order they opened in; the trade still open comes last.
+        funding_total = zero
+        timeline = done if cur is None else [*done, cur]
+        opened_at = [int(t["openedMs"]) for t in timeline]
+        for row in funding:
+            income = Decimal(str(row.get("income", 0)))
+            funding_total += income
+            paid_ms = int(row.get("time", 0))
+            idx = bisect_right(opened_at, paid_ms) - 1
+            owner: dict[str, Any] | None = None
+            gap_ms = FUNDING_MATCH_TOLERANCE_MS + 1
+            if idx >= 0:
+                owner = timeline[idx]
+                # Zero once the payment falls inside the trade (the open trade has no end yet)
+                gap_ms = 0 if owner is cur else max(0, paid_ms - int(owner["closedMs"]))
+            if gap_ms > 0 and idx + 1 < len(timeline) and opened_at[idx + 1] - paid_ms < gap_ms:
+                owner = timeline[idx + 1]
+                gap_ms = opened_at[idx + 1] - paid_ms
+            if owner is not None and gap_ms <= FUNDING_MATCH_TOLERANCE_MS:
+                owner["funding"] += income
+
         done.extend(orphans.values())
         done.sort(key=lambda t: int(t["closedMs"]))
 
-        # Map recent entry metadata in chronological order for TF/strategy attribution
-        entry_events = [ev for ev in self.recent_events if ev.get("event") == "ORDER_FILLED"]
         closed_rows: list[dict[str, Any]] = []
         budget = self.bot_config.margin_usd
 
@@ -949,14 +1356,14 @@ class BinanceDemoLiveTrader:
                 entry_px = exit_px - trade["dir"] * gross / qty
                 open_ts = close_ts
             oid = int(trade["closeOrderId"])
-            net = gross - comm
+            funding_usd = float(trade["funding"])
+            net = float(trade["gross"] - trade["comm"] + trade["funding"])
 
+            # The slot that opened the trade, found through the order that filled its entry
             tf_label, strat_label = "", ""
-            for ev in reversed(entry_events):
-                ev_ts = int(datetime.fromisoformat(str(ev["ts"])).timestamp())
-                if ev_ts <= close_ts + 5 and str(ev.get("side", "")) == orig_side:
-                    tf_label = str(ev.get("timeframe", ""))
-                    strat_raw = str(ev.get("strategy", ""))
+            for entry_oid in trade["openOrderIds"]:
+                if entry_oid in self._entry_labels:
+                    tf_label, strat_raw = self._entry_labels[entry_oid]
                     strat_label = STRATEGY_LABELS.get(strat_raw, strat_raw)
                     break
 
@@ -973,6 +1380,7 @@ class BinanceDemoLiveTrader:
                     "closeTs": close_ts,
                     "grossProfitUsd": round(gross, 4),
                     "feesUsd": round(-comm, 4),
+                    "fundingUsd": round(funding_usd, 4),
                     "profitUsd": round(net, 4),
                     "roiPct": round((net / budget * 100.0) if budget > 0 else 0.0, 2),
                     "outcome": "WIN" if net > 0.01 else ("LOSS" if net < -0.01 else "BE"),
@@ -983,7 +1391,7 @@ class BinanceDemoLiveTrader:
                 }
             )
         closed_rows.reverse()
-        return closed_rows, float(gross_sum - total_comm), float(total_comm)
+        return closed_rows, float(gross_sum - total_comm + funding_total), float(total_comm), float(funding_total)
 
     def _compute_ltf_cooldown_until(self, closed_rows: list[dict[str, Any]], now_utc: datetime) -> datetime | None:
         cooldown_min = self.bot_config.ltf_loss_cooldown_minutes
@@ -1003,6 +1411,9 @@ class BinanceDemoLiveTrader:
         sym = self.bot_config.symbol
 
         tick = self.client.get_book_ticker(sym)
+        if self.pending_entry is not None:
+            # An entry order was left in an unknown state: settle it before anything else
+            self._reconcile_pending_entry()
         pos = self.client.get_position(sym)
         m15_consensus = self._get_m15_consensus()
 
@@ -1050,7 +1461,10 @@ class BinanceDemoLiveTrader:
             if closed_now:
                 pos = self.client.get_position(sym)
 
-        closed_rows, realized_usd, total_comm = self._aggregate_closed_trades(self._sync_fills())
+        closed_rows, realized_usd, total_comm, total_funding = self._aggregate_closed_trades(
+            self._sync_fills(),
+            self._sync_funding(),
+        )
 
         floating_usd = float(pos["profitUsd"]) if pos is not None else 0.0
         total_pnl_usd = realized_usd + floating_usd
@@ -1084,7 +1498,8 @@ class BinanceDemoLiveTrader:
         ltf_in_cooldown = ltf_cooldown_until is not None
         weekend_paused = bool(self.bot_config.weekday_only and now.weekday() >= 5)
 
-        entry_allowed = (not weekend_paused) and (not bool(guard_status["blocked"]))
+        entry_pending = self.pending_entry is not None
+        entry_allowed = (not weekend_paused) and (not bool(guard_status["blocked"])) and (not entry_pending)
         if self.halted_reason is None and entry_allowed and pos is None:
             candidates: list[dict[str, Any]] = []
             for slot in self.bot_config.slots:
@@ -1148,9 +1563,13 @@ class BinanceDemoLiveTrader:
                     "Position already open"
                     if pos is not None
                     else (
-                        "Weekend pause"
-                        if weekend_paused
-                        else f"Guard blocked: {guard_status.get('reason') or 'active'}"
+                        "Earlier entry order not yet confirmed"
+                        if entry_pending
+                        else (
+                            "Weekend pause"
+                            if weekend_paused
+                            else f"Guard blocked: {guard_status.get('reason') or 'active'}"
+                        )
                     )
                 )
             )
@@ -1198,12 +1617,13 @@ class BinanceDemoLiveTrader:
             )
 
         acct = self.client.get_account()
-        est_qty = (
-            round_step(self.bot_config.fixed_qty, self.filters["stepSize"])
-            if self.bot_config.fixed_qty is not None
-            else round_step((self.bot_config.margin_usd * self.bot_config.leverage) / max(tick["bid"], 1.0), self.filters["stepSize"])
-        )
+        # lotSize is the full quantity; a slot whose timeframe trades a share of it shows its own
+        est_qty, _ = self._sized_qty(max(tick["bid"], 1.0))
         notional = round(est_qty * tick["bid"], 2)
+        slot_rows: list[dict[str, Any]] = []
+        for slot in self.bot_config.slots:
+            slot_qty, _ = self._sized_qty(max(tick["bid"], 1.0), slot.timeframe)
+            slot_rows.append({**asdict(slot), "qty": slot_qty, "notionalUsd": round(slot_qty * tick["bid"], 2)})
         state = {
             "venue": "BINANCE_DEMO",
             "status": "HALTED" if self.halted_reason else "RUNNING",
@@ -1228,6 +1648,7 @@ class BinanceDemoLiveTrader:
             "totalPnlUsd": round(total_pnl_usd, 4),
             "totalPnlPct": round((total_pnl_usd / budget * 100.0) if budget > 0 else 0.0, 2),
             "totalFeesUsd": round(-total_comm, 4),
+            "totalFundingUsd": round(total_funding, 4),
             "spreadUsdPerTrade": round(tick["spread"] * est_qty, 4),
             "closedTrades": len(closed_rows),
             "wins": wins,
@@ -1254,7 +1675,7 @@ class BinanceDemoLiveTrader:
                 "ltfPaused": ltf_in_cooldown,
                 "ltfCooldownUntilUtc": ltf_cooldown_until.isoformat() if ltf_cooldown_until is not None else None,
             },
-            "slots": [asdict(s) for s in self.bot_config.slots],
+            "slots": slot_rows,
             "slotSnapshots": [
                 self.slot_snapshots[f"{s.timeframe}:{s.strategy}"]
                 for s in self.bot_config.slots
@@ -1262,6 +1683,7 @@ class BinanceDemoLiveTrader:
             ],
             "recentDecisions": list(reversed(self.recent_decisions[-20:])),
             "activeTradeMeta": self.active_trade_meta,
+            "pendingEntry": self.pending_entry,
             "openPositions": open_pos_list,
             "closedDeals": closed_rows[:20],
             "botTrades": closed_rows[:50],

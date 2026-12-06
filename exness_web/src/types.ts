@@ -191,6 +191,7 @@ export interface LiveBotHistoryTrade {
   closeTs: number;
   grossProfitUsd?: number;
   feesUsd?: number;
+  fundingUsd?: number;
   profitUsd: number;
   roiPct?: number;
   outcome: "WIN" | "LOSS" | "BE";
@@ -206,6 +207,8 @@ export interface LiveBotSlot {
   sl_atr_mult: number;
   tp_atr_mult: number;
   bars?: number;
+  qty?: number;
+  notionalUsd?: number;
 }
 
 export interface LiveBotGuardEvent {
@@ -328,6 +331,7 @@ export interface LiveBotStatus {
   totalPnlUsd?: number;
   totalPnlPct?: number;
   totalFeesUsd?: number;
+  totalFundingUsd?: number;
   spreadUsdPerTrade?: number;
   closedTrades?: number;
   wins?: number;

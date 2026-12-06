@@ -39,11 +39,32 @@ function formatSlotsBadge(slots?: LiveBotSlot[]): string {
     return "M15 CCI · M5 Alligator · M1 Stoch (2×SL / 4×TP)";
   }
   const list = slots
-    .map((s) => `${s.timeframe} ${SLOT_SHORT_LABELS[s.strategy] ?? s.strategy}`)
+    .map((s) => {
+      const label = `${s.timeframe} ${SLOT_SHORT_LABELS[s.strategy] ?? s.strategy}`;
+      return s.qty !== undefined ? `${label} ${s.qty}` : label;
+    })
     .join(" · ");
   const sl = slots[0].sl_atr_mult;
   const tp = slots[0].tp_atr_mult;
   return `${list} (${sl}×SL / ${tp}×TP)`;
+}
+
+/** Smallest and largest value among the slots, or null when they all share one (or report none). */
+function slotRange(
+  slots: LiveBotSlot[] | undefined,
+  pick: (slot: LiveBotSlot) => number | undefined,
+): [number, number] | null {
+  const values = (slots ?? []).map(pick).filter((v): v is number => v !== undefined);
+  if (values.length === 0) {
+    return null;
+  }
+  const lo = Math.min(...values);
+  const hi = Math.max(...values);
+  return lo === hi ? null : [lo, hi];
+}
+
+function formatSignedUsd(value: number): string {
+  return `${value >= 0 ? "+" : "-"}$${Math.abs(value).toFixed(2)}`;
 }
 
 interface LiveBotCardProps {
@@ -97,6 +118,9 @@ export function LiveBotCard({ bot, onToggleGuards, togglingGuards }: LiveBotCard
   const floatingPct =
     bot.floatingPnlPct ?? (budget > 0 ? ((bot.floatingPnlUsd ?? 0) / budget) * 100 : 0);
   const totalFees = bot.totalFeesUsd ?? 0;
+  const totalFunding = bot.totalFundingUsd ?? 0;
+  const lotRange = slotRange(bot.slots, (slot) => slot.qty);
+  const notionalRange = slotRange(bot.slots, (slot) => slot.notionalUsd);
   const spreadUsd = bot.spreadUsdPerTrade ?? null;
   const openPos = bot.openPositions ?? [];
   const activePos = openPos[0] ?? null;
@@ -119,9 +143,15 @@ export function LiveBotCard({ bot, onToggleGuards, togglingGuards }: LiveBotCard
         <CardTitle className="flex items-center gap-2 text-amber-300">
           <Bot className="h-4 w-4" />
           {isBinance ? "Binance Demo Bot" : "Live Demo Bot"} · {bot.symbol} ($
-          {(bot.budgetUsd ?? 100).toFixed(0)} · {bot.lotSize ?? 0.01} {isBinance ? "BTC" : "lot"}
+          {(bot.budgetUsd ?? 100).toFixed(0)} ·{" "}
+          {lotRange ? `${lotRange[0]}–${lotRange[1]}` : (bot.lotSize ?? 0.01)}{" "}
+          {isBinance ? "BTC" : "lot"}
           {isBinance && bot.notionalUsd
-            ? ` · ${bot.leverage ?? 10}× ($${bot.notionalUsd.toFixed(0)} pos)`
+            ? ` · ${bot.leverage ?? 10}× ($${
+                notionalRange
+                  ? `${notionalRange[0].toFixed(0)}–$${notionalRange[1].toFixed(0)}`
+                  : bot.notionalUsd.toFixed(0)
+              } pos)`
             : bot.leverage
               ? ` · 1:${bot.leverage}`
               : ""}{" "}
@@ -306,6 +336,7 @@ export function LiveBotCard({ bot, onToggleGuards, togglingGuards }: LiveBotCard
             </div>
             <div className="mt-0.5 font-mono text-[10px] text-muted-foreground">
               Comm/Fee: ${Math.abs(totalFees).toFixed(2)}
+              {Math.abs(totalFunding) >= 0.005 ? ` · Funding ${formatSignedUsd(totalFunding)}` : ""}
               {spreadUsd !== null ? ` · Spread ~${spreadUsd.toFixed(2)}/trade` : ""}
             </div>
           </div>
@@ -575,7 +606,7 @@ export function LiveBotCard({ bot, onToggleGuards, togglingGuards }: LiveBotCard
                     <TableHead>Lot</TableHead>
                     <TableHead>Entry</TableHead>
                     <TableHead>Exit</TableHead>
-                    <TableHead>Fees ($)</TableHead>
+                    <TableHead>{isBinance ? "Fees · Funding ($)" : "Fees ($)"}</TableHead>
                     <TableHead>Result</TableHead>
                     <TableHead>Net PnL ($)</TableHead>
                     <TableHead>ROI (%)</TableHead>
@@ -610,6 +641,12 @@ export function LiveBotCard({ bot, onToggleGuards, togglingGuards }: LiveBotCard
                         <TableCell className="font-mono">{tr.exitPrice.toFixed(2)}</TableCell>
                         <TableCell className="font-mono text-muted-foreground">
                           ${Math.abs(tr.feesUsd ?? 0).toFixed(2)}
+                          {Math.abs(tr.fundingUsd ?? 0) >= 0.005 && (
+                            <span title="Funding received (+) or paid (-) while the trade was open">
+                              {" "}
+                              · F {formatSignedUsd(tr.fundingUsd ?? 0)}
+                            </span>
+                          )}
                         </TableCell>
                         <TableCell>
                           <Badge
