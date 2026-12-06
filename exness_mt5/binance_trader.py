@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 import hashlib
 import hmac
 import json
@@ -56,6 +57,17 @@ STRATEGY_LABELS: dict[str, str] = {
     "stoch_pullback": "Stoch Pullback",
     "vwap_pullback": "VWAP Pullback",
 }
+
+# Binance serves userTrades oldest-first, at most 1000 rows per request, and only for the 7 days
+# after startTime (a longer startTime..endTime span is refused with -4165). Windows stay a day
+# short of that so the local clock may differ from the exchange clock without hiding fills.
+USER_TRADES_PAGE_LIMIT = 1000
+USER_TRADES_WINDOW_MS = 6 * 24 * 3600 * 1000
+# Each poll re-reads this much history before the newest known fill, in case one is listed late
+USER_TRADES_OVERLAP_MS = 10 * 60 * 1000
+
+SL_BRACKET_ATTEMPTS = 3
+SL_BRACKET_RETRY_SECONDS = 0.5
 
 
 def load_binance_demo_credentials(env_path: Path = BINANCE_ENV_FILE) -> tuple[str, str, str]:
@@ -241,14 +253,17 @@ class BinanceFuturesDemoClient:
         except Exception:
             pass
 
-    def get_user_trades(self, symbol: str, start_time_ms: int) -> list[dict[str, Any]]:
-        return list(
-            self._signed_request(
-                "GET",
-                "/fapi/v1/userTrades",
-                {"symbol": symbol, "startTime": start_time_ms, "limit": 200},
-            )
-        )
+    def get_user_trades(
+        self,
+        symbol: str,
+        start_time_ms: int,
+        end_time_ms: int | None = None,
+        limit: int = USER_TRADES_PAGE_LIMIT,
+    ) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {"symbol": symbol, "startTime": start_time_ms, "limit": limit}
+        if end_time_ms is not None:
+            params["endTime"] = end_time_ms
+        return list(self._signed_request("GET", "/fapi/v1/userTrades", params))
 
     def place_order(self, params: dict[str, Any]) -> dict[str, Any]:
         return self._signed_request("POST", "/fapi/v1/order", params)
@@ -384,7 +399,9 @@ class BinanceDemoLiveTrader:
             "h1Bias": "NEUTRAL",
             "h4Bias": "NEUTRAL",
         }
-        self._kline_cache: dict[str, tuple[float, pd.DataFrame]] = {}
+        self._kline_cache: dict[str, tuple[float, int, pd.DataFrame]] = {}
+        self._fills: dict[int, dict[str, Any]] = {}
+        self._fills_cursor_ms = self.started_at_ms - 60000
 
     def connect(self) -> None:
         self.filters = self.client.get_exchange_filters(self.bot_config.symbol)
@@ -405,11 +422,14 @@ class BinanceDemoLiveTrader:
     def _get_klines_cached(self, tf: str, limit: int = 260, ttl_sec: float = 8.0) -> pd.DataFrame:
         now = time.time()
         cached = self._kline_cache.get(tf)
-        if cached is not None and (now - cached[0]) < ttl_sec:
-            return cached[1]
+        # A cached frame only answers requests it is long enough for: a short frame must never
+        # stand in for the history the M15 consensus and the slot engines need
+        if cached is not None and (now - cached[0]) < ttl_sec and cached[1] >= limit:
+            df = cached[2]
+            return df if len(df) <= limit else df.tail(limit).reset_index(drop=True)
         df = self.client.get_closed_klines(self.bot_config.symbol, TF_TO_BINANCE_INTERVAL[tf], limit=limit)
         if not df.empty:
-            self._kline_cache[tf] = (now, df)
+            self._kline_cache[tf] = (now, limit, df)
         return df
 
     def compute_order_qty(self, price: float) -> float:
@@ -624,14 +644,26 @@ class BinanceDemoLiveTrader:
                     "side": side,
                     "type": "MARKET",
                     "quantity": f"{qty}",
+                    # The default ACK reply carries no fill price; RESULT returns the executed order
+                    "newOrderRespType": "RESULT",
                 }
             )
             order_mode = "MARKET"
 
         avg_px = float(filled_order.get("avgPrice") or 0.0)
+        exec_qty = float(filled_order.get("executedQty") or 0.0)
+        if avg_px <= 0 or exec_qty <= 0:
+            # No fill details in the reply: read the real entry from the position rather than
+            # anchoring SL/TP to the quote sampled before the order went out
+            try:
+                live_pos = self.client.get_position(sym)
+            except Exception:
+                live_pos = None
+            if live_pos is not None and live_pos["side"] == side:
+                avg_px = float(live_pos["entryPrice"])
+                exec_qty = float(live_pos["qty"])
         if avg_px <= 0:
             avg_px = tick["ask"] if side == "BUY" else tick["bid"]
-        exec_qty = float(filled_order.get("executedQty") or qty)
         if exec_qty <= 0:
             exec_qty = qty
 
@@ -639,9 +671,23 @@ class BinanceDemoLiveTrader:
         sl_px = round_tick(avg_px - float(signal_info["slMult"]) * atr if side == "BUY" else avg_px + float(signal_info["slMult"]) * atr, tick_sz)
         tp_px = round_tick(avg_px + float(signal_info["tpMult"]) * atr if side == "BUY" else avg_px - float(signal_info["tpMult"]) * atr, tick_sz)
 
+        # Record the trade before attaching brackets so the local SL/TP failsafe covers it from here on
+        self.active_trade_meta = {
+            "orderId": int(filled_order.get("orderId", 0)),
+            "timeframe": signal_info["timeframe"],
+            "strategy": signal_info["strategy"],
+            "side": side,
+            "entryPrice": avg_px,
+            "sl": sl_px,
+            "tp": tp_px,
+            "qty": exec_qty,
+            "openTs": int(time.time()),
+            "orderMode": order_mode,
+            "slBracket": False,
+        }
+
         # 3) Attach broker-side Reduce-Only Maker Limit TP + Mark-Price SL
         tp_ok = False
-        sl_ok = False
         try:
             self.client.place_order(
                 {
@@ -658,25 +704,21 @@ class BinanceDemoLiveTrader:
         except Exception as exc:
             self._log_event({"event": "BRACKET_TP_WARN", "error": str(exc)})
 
-        try:
-            self.client.place_stop_loss_order(sym, close_side, sl_px, exec_qty)
-            sl_ok = True
-        except Exception as exc:
-            self._log_event({"event": "BRACKET_SL_WARN", "error": str(exc)})
+        sl_ok = False
+        sl_error = ""
+        for attempt in range(SL_BRACKET_ATTEMPTS):
+            try:
+                self.client.place_stop_loss_order(sym, close_side, sl_px, exec_qty)
+                sl_ok = True
+                break
+            except Exception as exc:
+                sl_error = str(exc)
+                if attempt + 1 < SL_BRACKET_ATTEMPTS:
+                    time.sleep(SL_BRACKET_RETRY_SECONDS)
+        self.active_trade_meta["slBracket"] = sl_ok
+        if not sl_ok:
+            self._log_event({"event": "BRACKET_SL_WARN", "error": sl_error, "attempts": SL_BRACKET_ATTEMPTS})
 
-        now_ts = int(time.time())
-        self.active_trade_meta = {
-            "orderId": int(filled_order.get("orderId", 0)),
-            "timeframe": signal_info["timeframe"],
-            "strategy": signal_info["strategy"],
-            "side": side,
-            "entryPrice": avg_px,
-            "sl": sl_px,
-            "tp": tp_px,
-            "qty": exec_qty,
-            "openTs": now_ts,
-            "orderMode": order_mode,
-        }
         payload = {
             "event": "ORDER_FILLED",
             "venue": "BINANCE_DEMO",
@@ -692,6 +734,14 @@ class BinanceDemoLiveTrader:
             **signal_info,
         }
         self._log_event(payload)
+
+        if not sl_ok:
+            # Never hold a position guarded only by this poll loop: it stops during outages
+            self._close_position_now(
+                {"side": side, "qty": exec_qty, "markPrice": avg_px},
+                "NO_STOP_EXIT",
+                "bn-no-sl-flatten",
+            )
         return payload
 
     def _close_position_now(self, pos: dict[str, Any], event_name: str, reason: str, extra: dict[str, Any] | None = None) -> None:
@@ -720,35 +770,150 @@ class BinanceDemoLiveTrader:
         self._log_event(payload)
         self.active_trade_meta = None
 
+    def _sync_fills(self) -> list[dict[str, Any]]:
+        """Pull fills not yet in the local ledger and return every fill since the bot started.
+
+        History is walked forward in windows, each paged until it is exhausted; later polls
+        only re-read the recent past.
+        """
+        now_ms = int(time.time() * 1000)
+        start = self._fills_cursor_ms
+        newest_ms = 0
+        while True:
+            end = start + USER_TRADES_WINDOW_MS
+            final = end >= now_ms
+            # The final request carries no endTime: Binance then serves up to startTime + 7 days,
+            # which reaches the newest fill even when the local clock runs behind the exchange
+            page = self.client.get_user_trades(
+                self.bot_config.symbol,
+                start,
+                None if final else end,
+                USER_TRADES_PAGE_LIMIT,
+            )
+            for fill in page:
+                self._fills[int(fill["id"])] = fill
+                newest_ms = max(newest_ms, int(fill["time"]))
+            if len(page) >= USER_TRADES_PAGE_LIMIT:
+                # Truncated page: resume from its last fill (ids absorb the re-read rows)
+                last_ms = max(int(fill["time"]) for fill in page)
+                start = last_ms if last_ms > start else start + 1
+                continue
+            if final:
+                break
+            start = end
+        # Both bounds trail the exchange clock: fills carry exchange timestamps, and a full
+        # window back from local time stays in the past unless the local clock is days ahead
+        self._fills_cursor_ms = max(
+            self._fills_cursor_ms,
+            newest_ms - USER_TRADES_OVERLAP_MS,
+            now_ms - USER_TRADES_WINDOW_MS,
+        )
+        return list(self._fills.values())
+
     def _aggregate_closed_trades(self, user_trades: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], float, float]:
-        """Group Binance userTrades by closing orderId into clean closed trade rows with exact fees."""
-        by_order: dict[int, list[dict[str, Any]]] = {}
-        total_comm = 0.0
-        for t in user_trades:
-            total_comm += float(t.get("commission", 0.0))
-            rpnl = float(t.get("realizedPnl", 0.0))
-            if abs(rpnl) > 1e-9:
-                oid = int(t.get("orderId", 0))
-                by_order.setdefault(oid, []).append(t)
+        """Rebuild round trips from fills so each closed trade carries its entry and exit commissions.
+
+        Returns (closed rows newest first, realized PnL net of every commission paid, total commission).
+        """
+
+        zero = Decimal(0)
+
+        def _new_trade(direction: int, opened_ms: int) -> dict[str, Any]:
+            return {
+                "dir": direction,
+                "openQty": zero,
+                "openNotional": zero,
+                "closeQty": zero,
+                "closeNotional": zero,
+                "gross": zero,
+                "comm": zero,
+                "openedMs": opened_ms,
+                "closedMs": 0,
+                "closeOrderId": 0,
+            }
+
+        total_comm = zero
+        gross_sum = zero
+        done: list[dict[str, Any]] = []
+        orphans: dict[int, dict[str, Any]] = {}
+        cur: dict[str, Any] | None = None
+        pos = zero  # signed position rebuilt from the fills
+        for f in sorted(user_trades, key=lambda t: (int(t.get("time", 0)), int(t.get("id", 0)))):
+            qty = Decimal(str(f.get("qty", 0)))
+            price = Decimal(str(f.get("price", 0)))
+            comm = Decimal(str(f.get("commission", 0)))
+            rpnl = Decimal(str(f.get("realizedPnl", 0)))
+            direction = 1 if str(f.get("side", "")) == "BUY" else -1
+            t_ms = int(f.get("time", 0))
+            oid = int(f.get("orderId", 0))
+            total_comm += comm
+            gross_sum += rpnl
+            if qty <= 0:
+                continue
+
+            if cur is None and rpnl != 0:
+                # Exit of a position opened before the fills in view: its entry fee is out of reach
+                orphan = orphans.setdefault(oid, _new_trade(-direction, 0))
+                orphan["closeQty"] += qty
+                orphan["closeNotional"] += price * qty
+                orphan["gross"] += rpnl
+                orphan["comm"] += comm
+                orphan["closedMs"] = t_ms
+                orphan["closeOrderId"] = oid
+                continue
+
+            if cur is None:
+                cur = _new_trade(direction, t_ms)
+            if direction == cur["dir"]:
+                cur["openQty"] += qty
+                cur["openNotional"] += price * qty
+                cur["comm"] += comm
+                pos += direction * qty
+                continue
+
+            closed_qty = min(qty, abs(pos))
+            closing_comm = comm * closed_qty / qty
+            cur["closeQty"] += closed_qty
+            cur["closeNotional"] += price * closed_qty
+            cur["gross"] += rpnl
+            cur["comm"] += closing_comm
+            cur["closedMs"] = t_ms
+            cur["closeOrderId"] = oid
+            pos += direction * closed_qty
+            if pos == 0:
+                done.append(cur)
+                cur = None
+                if qty > closed_qty:
+                    # The fill carried the position through flat: its remainder opens the next trade
+                    cur = _new_trade(direction, t_ms)
+                    cur["openQty"] = qty - closed_qty
+                    cur["openNotional"] = price * (qty - closed_qty)
+                    cur["comm"] = comm - closing_comm
+                    pos = direction * (qty - closed_qty)
+        done.extend(orphans.values())
+        done.sort(key=lambda t: int(t["closedMs"]))
 
         # Map recent entry metadata in chronological order for TF/strategy attribution
         entry_events = [ev for ev in self.recent_events if ev.get("event") == "ORDER_FILLED"]
         closed_rows: list[dict[str, Any]] = []
-        realized_net_sum = 0.0
         budget = self.bot_config.margin_usd
 
-        for oid, fills in sorted(by_order.items(), key=lambda kv: int(kv[1][-1].get("time", 0))):
-            gross = sum(float(f.get("realizedPnl", 0.0)) for f in fills)
-            comm = sum(float(f.get("commission", 0.0)) for f in fills)
-            qty = sum(float(f.get("qty", 0.0)) for f in fills)
-            exit_px = sum(float(f.get("price", 0.0)) * float(f.get("qty", 0.0)) for f in fills) / max(qty, 1e-9)
-            close_ms = int(fills[-1].get("time", 0))
-            close_ts = close_ms // 1000
-            # Closing SELL means original trade was BUY
-            orig_side = "BUY" if str(fills[0].get("side", "")) == "SELL" else "SELL"
-            entry_px = exit_px - (gross / max(qty, 1e-9)) if orig_side == "BUY" else exit_px + (gross / max(qty, 1e-9))
+        for trade in done:
+            qty = float(trade["closeQty"])
+            gross = float(trade["gross"])
+            comm = float(trade["comm"])
+            exit_px = float(trade["closeNotional"] / trade["closeQty"])
+            close_ts = int(trade["closedMs"]) // 1000
+            orig_side = "BUY" if trade["dir"] > 0 else "SELL"
+            if trade["openQty"] > 0:
+                entry_px = float(trade["openNotional"] / trade["openQty"])
+                open_ts = int(trade["openedMs"]) // 1000
+            else:
+                # Entry fills out of view: back the entry price out of the realized PnL
+                entry_px = exit_px - trade["dir"] * gross / qty
+                open_ts = close_ts
+            oid = int(trade["closeOrderId"])
             net = gross - comm
-            realized_net_sum += net
 
             tf_label, strat_label = "", ""
             for ev in reversed(entry_events):
@@ -767,7 +932,7 @@ class BinanceDemoLiveTrader:
                     "volume": round(qty, 4),
                     "entryPrice": round(entry_px, 2),
                     "exitPrice": round(exit_px, 2),
-                    "openTime": datetime.fromtimestamp(close_ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M"),
+                    "openTime": datetime.fromtimestamp(open_ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M"),
                     "closeTime": datetime.fromtimestamp(close_ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M"),
                     "closeTs": close_ts,
                     "grossProfitUsd": round(gross, 4),
@@ -782,7 +947,7 @@ class BinanceDemoLiveTrader:
                 }
             )
         closed_rows.reverse()
-        return closed_rows, realized_net_sum, total_comm
+        return closed_rows, float(gross_sum - total_comm), float(total_comm)
 
     def _compute_ltf_cooldown_until(self, closed_rows: list[dict[str, Any]], now_utc: datetime) -> datetime | None:
         cooldown_min = self.bot_config.ltf_loss_cooldown_minutes
@@ -819,7 +984,11 @@ class BinanceDemoLiveTrader:
             is_buy = pos["side"] == "BUY"
 
             closed_now = False
-            if sl_val > 0 and ((is_buy and mark <= sl_val) or ((not is_buy) and mark >= sl_val)):
+            if meta.get("slBracket") is False:
+                # Entry never got its exchange-side stop and the flatten did not go through: retry it
+                self._close_position_now(pos, "NO_STOP_EXIT", "bn-no-sl-flatten")
+                closed_now = True
+            elif sl_val > 0 and ((is_buy and mark <= sl_val) or ((not is_buy) and mark >= sl_val)):
                 self._close_position_now(pos, "LOCAL_SL_EXIT", "bn-sl-failsafe")
                 closed_now = True
             elif tp_val > 0 and ((is_buy and mark >= tp_val) or ((not is_buy) and mark <= tp_val)):
@@ -842,8 +1011,7 @@ class BinanceDemoLiveTrader:
             if closed_now:
                 pos = self.client.get_position(sym)
 
-        user_trades = self.client.get_user_trades(sym, self.started_at_ms - 60000)
-        closed_rows, realized_usd, total_comm = self._aggregate_closed_trades(user_trades)
+        closed_rows, realized_usd, total_comm = self._aggregate_closed_trades(self._sync_fills())
 
         floating_usd = float(pos["profitUsd"]) if pos is not None else 0.0
         total_pnl_usd = realized_usd + floating_usd
@@ -932,7 +1100,7 @@ class BinanceDemoLiveTrader:
                 )
             )
             for slot in self.bot_config.slots:
-                df = self._get_klines_cached(slot.timeframe, limit=10, ttl_sec=10.0)
+                df = self._get_klines_cached(slot.timeframe, limit=slot.bars, ttl_sec=10.0)
                 if not df.empty:
                     slot_key = f"{slot.timeframe}:{slot.strategy}"
                     latest_ts = int(df["time"].iloc[-1])
