@@ -20,7 +20,6 @@ from urllib.request import Request, urlopen
 import pandas as pd
 
 from exness_mt5.live_trader import (
-    DEFAULT_BTC_SLOTS,
     ENGINE_SCORE_WEIGHT,
     StrategySlot,
     TF_SCORE_WEIGHT,
@@ -51,6 +50,8 @@ TF_TO_BINANCE_INTERVAL: dict[str, str] = {
     "H4": "4h",
 }
 
+TF_SECONDS: dict[str, int] = {"M1": 60, "M5": 300, "M15": 900, "M30": 1800, "H1": 3600, "H4": 14400}
+
 STRATEGY_LABELS: dict[str, str] = {
     "cci_hook": "CCI Hook",
     "alligator_aroon_adx": "Alligator + Aroon + ADX",
@@ -68,6 +69,15 @@ USER_TRADES_OVERLAP_MS = 10 * 60 * 1000
 
 SL_BRACKET_ATTEMPTS = 3
 SL_BRACKET_RETRY_SECONDS = 0.5
+
+# Binance trades the M15 hook and the H4 Alligator. M1 is left out because its stop sits so close
+# to the entry that two taker fees average about 79% of the risk per trade, which takes a win rate
+# near 60% to break even at 1:2. The M5 Alligator is left out because it lost over 2020-2026 on
+# mainnet candles (profit factor 0.90), where the same engine on H4 gained in each of the 7 years.
+BINANCE_BTC_SLOTS: tuple[StrategySlot, ...] = (
+    StrategySlot(timeframe="M15", strategy="cci_hook", sl_atr_mult=2.0, tp_atr_mult=4.0),
+    StrategySlot(timeframe="H4", strategy="alligator_aroon_adx", sl_atr_mult=2.0, tp_atr_mult=4.0),
+)
 
 
 def load_binance_demo_credentials(env_path: Path = BINANCE_ENV_FILE) -> tuple[str, str, str]:
@@ -107,6 +117,11 @@ def round_tick(price: float, tick: float) -> float:
         return round(price, 2)
     decimals = max(0, -int(math.floor(math.log10(tick))))
     return round(round(price / tick) * tick, decimals)
+
+
+def fee_to_risk(price: float, atr: float, sl_atr_mult: float, taker_fee_rate: float) -> float:
+    """Worst-case round trip (taker in, taker out at the stop) as a share of the stop distance."""
+    return round((2.0 * taker_fee_rate * price) / (sl_atr_mult * atr), 4)
 
 
 class BinanceFuturesDemoClient:
@@ -319,16 +334,31 @@ class BinanceBotConfig:
     margin_type: str = "ISOLATED"
     max_drawdown_usd: float = 100.0
     poll_seconds: float = 2.0
-    weekday_only: bool = False  # 24/7 by default on Demo for immediate weekend testing
+    weekday_only: bool = True  # Skipping Sat/Sun entries improved both the 12-month and the 4-year backtest
     min_confidence: int = 70
     m15_boss_adx_min: float = 20.0
     require_m15_consensus_for_ltf: bool = True
     require_htf_macro_gate: bool = True
     ltf_loss_cooldown_minutes: int = 90
     exit_on_m15_ema200_breach: bool = True
+    # Rule 4c judges a trade on the M15 chart. A trade entered on one of these timeframes is left
+    # to its stop and target: on 2020-2026 candles the H4 slot lost with the rule and gained without it.
+    trend_exit_exempt_timeframes: tuple[str, ...] = ("H4",)
+    # Share of the quantity that an entry on a timeframe trades (1.0 when not listed). An H4 stop
+    # sits about five times as far from the entry as an M15 stop, so the H4 slot trades less.
+    qty_scale_by_timeframe: tuple[tuple[str, float], ...] = (("H4", 0.3),)
+    # A signal is only acted on this soon after its bar closed. After a restart the latest closed
+    # bar can be hours old, and the price is no longer the one the signal fired at.
+    max_signal_age_seconds: float = 120.0
     prefer_maker_entry: bool = True
     maker_wait_seconds: float = 2.5
-    slots: tuple[StrategySlot, ...] = DEFAULT_BTC_SLOTS
+    # A signal is skipped when a round trip at the taker rate would cost more than this share of
+    # its stop distance (None turns the cap off)
+    max_fee_to_risk: float | None = 0.25
+    # Mainnet USD-M taker rate at the base fee tier, which the cap was backtested with (the demo
+    # venue charges 0.04%)
+    taker_fee_rate: float = 0.0005
+    slots: tuple[StrategySlot, ...] = BINANCE_BTC_SLOTS
     guards: MarketGuardConfig = MarketGuardConfig(max_spread_price=25.0)
 
 
@@ -393,7 +423,7 @@ class BinanceDemoLiveTrader:
             "ema200": None,
             "barCloseTs": 0,
         }
-        self._htf_cache_bar_ts: int | None = None
+        self._htf_cache_bar_ts: tuple[int, int] | None = None
         self._htf_cache_macro: dict[str, Any] = {
             "side": "ANY",
             "h1Bias": "NEUTRAL",
@@ -432,14 +462,15 @@ class BinanceDemoLiveTrader:
             self._kline_cache[tf] = (now, limit, df)
         return df
 
-    def compute_order_qty(self, price: float) -> float:
+    def compute_order_qty(self, price: float, timeframe: str = "") -> float:
         if price <= 0:
             raise ValueError(f"Invalid price {price}")
+        scale = dict(self.bot_config.qty_scale_by_timeframe).get(timeframe, 1.0)
         if self.bot_config.fixed_qty is not None:
-            qty = round_step(self.bot_config.fixed_qty, self.filters["stepSize"])
+            qty = round_step(self.bot_config.fixed_qty * scale, self.filters["stepSize"])
             notional = qty * price
         else:
-            notional = self.bot_config.margin_usd * self.bot_config.leverage
+            notional = self.bot_config.margin_usd * self.bot_config.leverage * scale
             qty = round_step(notional / price, self.filters["stepSize"])
         if notional < self.filters["minNotional"]:
             raise ValueError(f"Order notional ${notional:.2f} < minNotional ${self.filters['minNotional']:.2f}")
@@ -484,11 +515,13 @@ class BinanceDemoLiveTrader:
         h1_df = self._get_klines_cached("H1", limit=260, ttl_sec=60.0)
         if h1_df.empty or len(h1_df) < 85:
             return self._htf_cache_macro
-        latest_h1_ts = int(h1_df["time"].iloc[-1])
-        if self._htf_cache_bar_ts == latest_h1_ts:
-            return self._htf_cache_macro
         h4_df = self._get_klines_cached("H4", limit=260, ttl_sec=120.0)
         if h4_df.empty or len(h4_df) < 85:
+            return self._htf_cache_macro
+        # Keyed on both frames: an H4 slot refreshes the shared H4 frame on its own schedule, so
+        # a new H4 bar can arrive without a new H1 bar
+        latest_bars = (int(h1_df["time"].iloc[-1]), int(h4_df["time"].iloc[-1]))
+        if self._htf_cache_bar_ts == latest_bars:
             return self._htf_cache_macro
 
         def _ema_close(frame: pd.DataFrame) -> tuple[float, float, float]:
@@ -504,7 +537,7 @@ class BinanceDemoLiveTrader:
         h1_bias = "BUY" if (h1_e50 > h1_e200 and h1_c > h1_e200) else ("SELL" if (h1_e50 < h1_e200 and h1_c < h1_e200) else "NEUTRAL")
         h4_bias = "BUY" if h4_c > h4_e200 else ("SELL" if h4_c < h4_e200 else "NEUTRAL")
         side = h1_bias if (h1_bias in ("BUY", "SELL") and h1_bias == h4_bias) else "NEUTRAL"
-        self._htf_cache_bar_ts = latest_h1_ts
+        self._htf_cache_bar_ts = latest_bars
         self._htf_cache_macro = {"side": side, "h1Bias": h1_bias, "h4Bias": h4_bias}
         return self._htf_cache_macro
 
@@ -564,11 +597,13 @@ class BinanceDemoLiveTrader:
             "strategy": slot.strategy,
             "side": sig,
             "barTime": str(last["time_str"]),
+            "barCloseTs": latest_ts + TF_SECONDS[slot.timeframe],
             "atr": atr,
             "slMult": slot.sl_atr_mult,
             "tpMult": slot.tp_atr_mult,
             "rsi": round(float(last["rsi"]), 1),
             "confidence": int(last["confidence"]),
+            "feeToRisk": fee_to_risk(float(last["close"]), atr, slot.sl_atr_mult, self.bot_config.taker_fee_rate),
         }
 
     def _select_best_signal(
@@ -586,6 +621,7 @@ class BinanceDemoLiveTrader:
             htf_macro=htf_macro,
             require_htf_macro_gate=self.bot_config.require_htf_macro_gate,
             require_m15_consensus_for_ltf=self.bot_config.require_m15_consensus_for_ltf,
+            max_fee_to_risk=self.bot_config.max_fee_to_risk,
         )
         return best
 
@@ -594,7 +630,7 @@ class BinanceDemoLiveTrader:
         side = signal_info["side"]
         close_side = "SELL" if side == "BUY" else "BUY"
         entry_ref = tick["bid"] if side == "BUY" else tick["ask"]
-        qty = self.compute_order_qty(entry_ref)
+        qty = self.compute_order_qty(entry_ref, str(signal_info["timeframe"]))
         tick_sz = self.filters["tickSize"]
 
         filled_order: dict[str, Any] | None = None
@@ -994,7 +1030,10 @@ class BinanceDemoLiveTrader:
             elif tp_val > 0 and ((is_buy and mark >= tp_val) or ((not is_buy) and mark <= tp_val)):
                 self._close_position_now(pos, "LOCAL_TP_EXIT", "bn-tp-failsafe")
                 closed_now = True
-            elif self.bot_config.exit_on_m15_ema200_breach:
+            elif (
+                self.bot_config.exit_on_m15_ema200_breach
+                and meta.get("timeframe") not in self.bot_config.trend_exit_exempt_timeframes
+            ):
                 m15_c = m15_consensus.get("close")
                 m15_e200 = m15_consensus.get("ema200")
                 bar_close_ts = int(m15_consensus.get("barCloseTs") or 0)
@@ -1050,8 +1089,23 @@ class BinanceDemoLiveTrader:
             candidates: list[dict[str, Any]] = []
             for slot in self.bot_config.slots:
                 sig = self._evaluate_slot(slot)
-                if sig is not None:
-                    candidates.append(sig)
+                if sig is None:
+                    continue
+                age_seconds = now.timestamp() - float(sig["barCloseTs"])
+                if age_seconds > self.bot_config.max_signal_age_seconds:
+                    reason = f"Signal bar closed {age_seconds:.0f}s ago (limit {self.bot_config.max_signal_age_seconds:.0f}s)"
+                    snap = self.slot_snapshots.get(sig["slot"])
+                    if snap is not None:
+                        snap["status"] = "REJECTED"
+                        snap["reason"] = reason
+                    self._log_event({"event": "STALE_SIGNAL", "reason": reason, **sig})
+                    continue
+                candidates.append(sig)
+            if candidates:
+                # The cached H1 and H4 frames may predate the bar that just fired: gate it on fresh ones
+                self._kline_cache.pop("H1", None)
+                self._kline_cache.pop("H4", None)
+                htf_macro = self._get_htf_macro_bias()
             best, decision = evaluate_signal_candidates(
                 candidates,
                 min_confidence=self.bot_config.min_confidence,
@@ -1060,6 +1114,7 @@ class BinanceDemoLiveTrader:
                 htf_macro=htf_macro,
                 require_htf_macro_gate=self.bot_config.require_htf_macro_gate,
                 require_m15_consensus_for_ltf=self.bot_config.require_m15_consensus_for_ltf,
+                max_fee_to_risk=self.bot_config.max_fee_to_risk,
             )
             if decision is not None:
                 rec = {"ts": datetime.now(tz=timezone.utc).isoformat(), **decision}
@@ -1184,6 +1239,7 @@ class BinanceDemoLiveTrader:
             "selectorStatus": {
                 "policy": "POLICY_D_MACRO",
                 "minConfidence": self.bot_config.min_confidence,
+                "maxFeeToRisk": self.bot_config.max_fee_to_risk,
                 "m15Consensus": m15_consensus["side"],
                 "m15Adx": m15_consensus["adx"],
                 "m15EmaBias": m15_consensus["emaBias"],
@@ -1265,7 +1321,18 @@ def main() -> None:
     parser.add_argument("--qty", type=float, default=0.01, help="Fixed BTC quantity per trade (0 to use margin*leverage)")
     parser.add_argument("--max-dd", type=float, default=100.0)
     parser.add_argument("--poll", type=float, default=2.0)
-    parser.add_argument("--weekday-only", action="store_true", help="Skip Sat/Sun weekend entries")
+    parser.add_argument(
+        "--weekday-only",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Skip Sat/Sun weekend entries (--no-weekday-only trades 24/7)",
+    )
+    parser.add_argument(
+        "--max-fee-risk",
+        type=float,
+        default=0.25,
+        help="Skip signals whose round-trip taker fees exceed this share of the stop distance (0 to disable)",
+    )
     parser.add_argument("--no-guards", action="store_true", help="Disable macro news blackout and spread/ATR circuit breaker")
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args()
@@ -1283,6 +1350,7 @@ def main() -> None:
         max_drawdown_usd=args.max_dd,
         poll_seconds=args.poll,
         weekday_only=args.weekday_only,
+        max_fee_to_risk=args.max_fee_risk if args.max_fee_risk > 0 else None,
         guards=MarketGuardConfig(
             enabled=not args.no_guards,
             max_spread_price=25.0,
