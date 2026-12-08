@@ -721,6 +721,16 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
+    @app.get("/api/gold/engines")
+    def gold_engine_stats() -> dict[str, Any]:
+        stats_file = Path("logs") / "backtest_klines" / "gold_engine_stats.json"
+        if not stats_file.is_file():
+            return {"symbol": "XAUUSDm", "engines": [], "message": "Gold engine stats cache not built yet."}
+        try:
+            return json.loads(stats_file.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Failed to read Gold engine stats: {exc}") from exc
+
     @app.get("/api/bot/status")
     def bot_status() -> dict[str, Any]:
         binance_state_file = Path("logs") / "binance_live_bot.json"

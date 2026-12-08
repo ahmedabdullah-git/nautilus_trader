@@ -74,8 +74,11 @@ export function StrategyForm({ values, onApply }: StrategyFormProps) {
                   <option value="cci_hook">CCI Hook (BTC M15/H1)</option>
                   <option value="stoch_pullback">Stoch Pullback (BTC All-TF)</option>
                   <option value="alligator_aroon_adx">Alligator + Aroon + ADX (BTC H4)</option>
-                  <option value="vidya_macd">VIDYA + MACD (Gold M5/M15)</option>
-                  <option value="donchian_vhf">Donchian + VHF (Gold All-TF)</option>
+                  <option value="vidya_macd">VIDYA + MACD (Gold H4)</option>
+                  <option value="dema_amat">DEMA + AMAT (Gold D1/H1)</option>
+                  <option value="linreg_pullback">Linear Reg Pullback (Gold D1)</option>
+                  <option value="kc_bb_squeeze">Keltner + BB Squeeze (Gold H1)</option>
+                  <option value="donchian_vhf">Donchian + VHF (Gold H1/H4)</option>
                   <option value="kama_hma">KAMA + HMA + ER (All TF)</option>
                   <option value="ichimoku_tenkan">Ichimoku Tenkan (M1 Scalp)</option>
                   <option value="vwap_pullback">VWAP Pullback (60%+ WR)</option>

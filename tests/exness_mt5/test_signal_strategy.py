@@ -81,6 +81,9 @@ def test_kama_hma_and_ichimoku_strategies_run() -> None:
         "vidya_macd",
         "donchian_vhf",
         "alligator_aroon_adx",
+        "dema_amat",
+        "linreg_pullback",
+        "kc_bb_squeeze",
     ):
         summary = backtrack_signals(df, symbol="XAUUSDm", timeframe="M1", params=SignalParams(strategy=strat))
         assert summary.bars_analyzed == 260

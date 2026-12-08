@@ -54,6 +54,9 @@ export type StrategyMode =
   | "vidya_macd"
   | "donchian_vhf"
   | "alligator_aroon_adx"
+  | "dema_amat"
+  | "linreg_pullback"
+  | "kc_bb_squeeze"
   | "trend"
   | "mean_reversion"
   | "hurst_auto";
@@ -142,6 +145,47 @@ export interface GoldOverviewItem {
 export interface GoldOverviewPayload {
   symbol: string;
   items: GoldOverviewItem[];
+}
+
+export interface GoldEngineStat {
+  id: string;
+  strategy: string;
+  label: string;
+  timeframe: string;
+  years: number;
+  rr: string;
+  dayTrade: boolean;
+  chartSupported: boolean;
+  recentSlPerOz: number;
+  trades: number;
+  tradesPerYear: number;
+  winRatePct: number;
+  pfR: number;
+  swapFreePfR: number;
+  avgR: number;
+  sumR: number;
+  maxDdR: number;
+  pPosPct: number;
+  safeOz: number;
+  slUsd: number;
+  marginUsd: number;
+  estAnnualUsd: number;
+  estAnnualPct: number;
+  swapFreeAnnualPct: number;
+  greenYears: number;
+  totalYears: number;
+}
+
+export interface GoldEnginesPayload {
+  symbol: string;
+  generatedAtUtc?: string;
+  budgetUsd?: number;
+  leverage?: number;
+  goldPriceRef?: number;
+  standardMinNotionalUsd?: number;
+  standardMinMargin10xUsd?: number;
+  portfolioNote?: string;
+  engines: GoldEngineStat[];
 }
 
 export interface StrategyFormValues {

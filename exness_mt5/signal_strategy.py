@@ -542,6 +542,61 @@ def compute_indicators(df: pd.DataFrame, params: SignalParams) -> pd.DataFrame:
         & (out["adx"] >= allig_adx_min)
     )
 
+    # 11) DEMA + AMAT Pullback (ported from dema.rs + amat.rs; Gold D1/H1 top high-WR winner)
+    e10 = close.ewm(span=10, adjust=False).mean()
+    dema10 = 2.0 * e10 - e10.ewm(span=10, adjust=False).mean()
+    e30 = close.ewm(span=30, adjust=False).mean()
+    dema30 = 2.0 * e30 - e30.ewm(span=30, adjust=False).mean()
+    dema_bull_trig = (
+        (dema10 > dema30)
+        & (dema10 > dema10.shift(1))
+        & (dema30 > dema30.shift(1))
+        & (close > out["ema_200"])
+        & (low <= dema10)
+        & (close > dema10)
+        & (close > open_s)
+        & candle_ok
+    )
+    dema_bear_trig = (
+        (dema10 < dema30)
+        & (dema10 < dema10.shift(1))
+        & (dema30 < dema30.shift(1))
+        & (close < out["ema_200"])
+        & (high >= dema10)
+        & (close < dema10)
+        & (close < open_s)
+        & candle_ok
+    )
+
+    # 12) Linear Regression Channel Pullback (ported from lr.rs; Gold D1 63% WR champion)
+    lr_w = 20
+    lr_slope = np.full(n, np.nan)
+    lr_val = np.full(n, np.nan)
+    if n >= lr_w:
+        lr_x = np.arange(lr_w, dtype=float)
+        lr_xm = lr_x - lr_x.mean()
+        lr_xvar = float(np.sum(lr_xm**2))
+        lr_win = np.lib.stride_tricks.sliding_window_view(close_arr, lr_w)
+        lr_ym = lr_win.mean(axis=1)
+        lr_s_arr = ((lr_win - lr_ym[:, None]) * lr_xm[None, :]).sum(axis=1) / lr_xvar
+        lr_slope[lr_w - 1 :] = lr_s_arr
+        lr_val[lr_w - 1 :] = lr_ym + lr_s_arr * (lr_w - 1 - lr_x.mean())
+    lr_s = pd.Series(lr_slope, index=out.index)
+    lr_v = pd.Series(lr_val, index=out.index)
+    lr_bull_trig = (lr_s > 0.0) & (close > out["ema_200"]) & (low <= lr_v) & (close > lr_v) & (close > open_s) & candle_ok
+    lr_bear_trig = (lr_s < 0.0) & (close < out["ema_200"]) & (high >= lr_v) & (close < lr_v) & (close < open_s) & candle_ok
+
+    # 13) Keltner + Bollinger Squeeze Breakout (ported from kc.rs + bb.rs; Gold H1 breakout winner)
+    ema20 = close.ewm(span=20, adjust=False).mean()
+    bb_mid = close.rolling(20).mean()
+    bb_std = close.rolling(20).std()
+    kc_up = ema20 + 1.5 * out["atr"]
+    kc_lo = ema20 - 1.5 * out["atr"]
+    in_squeeze = ((bb_mid + 2.0 * bb_std) < kc_up) & ((bb_mid - 2.0 * bb_std) > kc_lo)
+    was_squeeze = in_squeeze.rolling(5).max().shift(1).fillna(0) > 0
+    sq_bull_trig = was_squeeze & (~in_squeeze) & (close > out["ema_200"]) & (close > kc_up) & (close > open_s) & candle_ok
+    sq_bear_trig = was_squeeze & (~in_squeeze) & (close < out["ema_200"]) & (close < kc_lo) & (close < open_s) & candle_ok
+
     strat = params.strategy.lower()
     warmup = max(params.slow_ema, params.atr_period, params.rsi_period, params.mr_window, 78)
     signal = np.full(n, "HOLD", dtype=object)
@@ -586,6 +641,21 @@ def compute_indicators(df: pd.DataFrame, params: SignalParams) -> pd.DataFrame:
             if bool(allig_bull_trig.iloc[i]):
                 signal[i] = "BUY"
             elif bool(allig_bear_trig.iloc[i]):
+                signal[i] = "SELL"
+        elif strat == "dema_amat":
+            if bool(dema_bull_trig.iloc[i]):
+                signal[i] = "BUY"
+            elif bool(dema_bear_trig.iloc[i]):
+                signal[i] = "SELL"
+        elif strat == "linreg_pullback":
+            if bool(lr_bull_trig.iloc[i]):
+                signal[i] = "BUY"
+            elif bool(lr_bear_trig.iloc[i]):
+                signal[i] = "SELL"
+        elif strat == "kc_bb_squeeze":
+            if bool(sq_bull_trig.iloc[i]):
+                signal[i] = "BUY"
+            elif bool(sq_bear_trig.iloc[i]):
                 signal[i] = "SELL"
         elif strat == "kama_hma":
             if bool(kama_bull_trig.iloc[i]):
@@ -681,6 +751,9 @@ def backtrack_signals(
         "vidya_macd",
         "donchian_vhf",
         "alligator_aroon_adx",
+        "dema_amat",
+        "linreg_pullback",
+        "kc_bb_squeeze",
     )
     # Pullback engines use strict 1:2 RR (2.0x ATR SL / 4.0x ATR TP) + 3-bar cooldown
     effective_sl_mult = 2.0 if is_pullback else cfg.sl_atr_mult

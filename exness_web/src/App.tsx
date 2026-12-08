@@ -10,6 +10,7 @@ import {
   TrendingUp,
 } from "lucide-react";
 import { useEffect, useState } from "react";
+import { GoldEnginesCard } from "@/components/GoldEnginesCard";
 import { GoldTimeframeMatrix } from "@/components/GoldTimeframeMatrix";
 import { LiveBotCard } from "@/components/LiveBotCard";
 import { LiveChart } from "@/components/LiveChart";
@@ -20,6 +21,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import {
   fetchBotStatus,
+  fetchGoldEngineStats,
   fetchMarketChart,
   fetchMarketOverview,
   SUPPORTED_PAIRS,
@@ -45,7 +47,7 @@ interface LiveWsSnapshot {
   floatingPnlUsd: number;
 }
 
-const TIMEFRAMES = ["M1", "M5", "M15", "M30", "H1", "H4"];
+const TIMEFRAMES = ["M1", "M5", "M15", "M30", "H1", "H4", "D1"];
 
 export function App() {
   const [symbol, setSymbol] = useState<SupportedSymbol>("BTCUSDm");
@@ -121,6 +123,14 @@ export function App() {
     queryKey: ["live-bot-status"],
     queryFn: fetchBotStatus,
     refetchInterval: livePolling ? 3000 : false,
+    placeholderData: keepPreviousData,
+  });
+
+  const goldEnginesQuery = useQuery({
+    queryKey: ["gold-engine-stats"],
+    queryFn: fetchGoldEngineStats,
+    enabled: symbol === "XAUUSDm",
+    staleTime: 60_000,
     placeholderData: keepPreviousData,
   });
 
@@ -285,13 +295,33 @@ export function App() {
         />
 
         <div className="flex min-w-0 flex-col gap-3">
-          <LiveBotCard
-            bot={mergedBot}
-            onToggleGuards={(enabled) => guardMutation.mutate(enabled)}
-            togglingGuards={guardMutation.isPending}
-          />
+          {symbol === "XAUUSDm" ? (
+            <GoldEnginesCard
+              data={goldEnginesQuery.data ?? null}
+              activeStrategy={params.strategy}
+              activeTimeframe={timeframe}
+              onSelectEngine={(strategy, tf, dayTrade) => {
+                setTimeframe(tf);
+                setParams((prev) => ({
+                  ...prev,
+                  strategy,
+                  sessionOnly: dayTrade,
+                }));
+              }}
+            />
+          ) : (
+            <LiveBotCard
+              bot={mergedBot}
+              onToggleGuards={(enabled) => guardMutation.mutate(enabled)}
+              togglingGuards={guardMutation.isPending}
+            />
+          )}
 
-          <StrategyForm values={params} onApply={setParams} />
+          <StrategyForm
+            key={`${params.strategy}-${params.sessionOnly}`}
+            values={params}
+            onApply={setParams}
+          />
 
           {chartQuery.isError && (
             <div className="rounded-lg border border-rose-500/50 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
