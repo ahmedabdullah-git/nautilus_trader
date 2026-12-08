@@ -1,4 +1,10 @@
-import type { ChartPayload, GoldOverviewPayload, LiveBotStatus, StrategyFormValues } from "@/types";
+import type {
+  ChartPayload,
+  GoldEnginesPayload,
+  GoldOverviewPayload,
+  LiveBotStatus,
+  StrategyFormValues,
+} from "@/types";
 
 export type SupportedSymbol = "XAUUSDm" | "BTCUSDm";
 
@@ -75,4 +81,12 @@ export async function toggleBotGuards(
     throw new Error(body || `HTTP ${res.status}`);
   }
   return (await res.json()) as { ok: boolean; guardsEnabled: boolean; updatedAt: string };
+}
+
+export async function fetchGoldEngineStats(): Promise<GoldEnginesPayload> {
+  const res = await fetch("/api/gold/engines");
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}`);
+  }
+  return (await res.json()) as GoldEnginesPayload;
 }
